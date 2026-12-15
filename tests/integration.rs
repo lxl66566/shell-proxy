@@ -5,11 +5,14 @@
 //! every test skips itself with a notice instead of failing.
 
 use std::{
+    io::ErrorKind,
+    pin::Pin,
     process::Command,
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -18,10 +21,13 @@ use shell_proxy::{
     config,
     proto::{ExecRequest, Signal},
 };
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWrite, sync::mpsc};
 
 struct Harness {
     host: String,
+    /// Session for tests that do not need a named one; unique per test process
+    /// so concurrently running test processes never share remote state.
+    session: String,
     /// Serializes tests: they share one daemon and its per-host cwd state.
     lock: tokio::sync::Mutex<()>,
     reachable: AtomicU8, // 0 = unknown, 1 = yes, 2 = no
@@ -41,12 +47,16 @@ fn harness() -> &'static Harness {
                 .to_string_lossy()
                 .into_owned()
         };
+        let session = unique_session("main");
         // SAFETY: every test reaches `harness()` before touching SP_SOCK /
-        // SP_IDLE_SECS / SP_DAEMON_EXE, and OnceLock serializes this
-        // initialization, so no thread reads these variables while they are
-        // being written.
+        // SP_SESSION / SP_IDLE_SECS / SP_DAEMON_EXE, and OnceLock serializes
+        // this initialization, so no thread reads these variables while they
+        // are being written.
         unsafe {
             std::env::set_var(config::ENV_SOCK, &sock);
+            // CLI subprocesses inherit SP_SESSION and use the same isolated
+            // session as the in-process helpers.
+            std::env::set_var(config::ENV_SESSION, &session);
             std::env::set_var("SP_IDLE_SECS", "300");
             // The daemon must be the real sp binary: current_exe() here is the
             // test binary, and libtest would parse "daemon" as a test-name
@@ -70,11 +80,17 @@ fn harness() -> &'static Harness {
         client::spawn_daemon().expect("spawn daemon");
 
         Harness {
-            host: std::env::var("SP_TEST_HOST").unwrap_or_else(|_| "ls".into()),
+            host: std::env::var("SP_TEST_HOST").unwrap_or_else(|_| "lse".into()),
+            session,
             lock: tokio::sync::Mutex::new(()),
             reachable: AtomicU8::new(0),
         }
     })
+}
+
+/// Session used by calls that do not name one.
+fn default_session() -> String {
+    harness().session.clone()
 }
 
 /// Serialize tests and skip when the host is unreachable.
@@ -134,7 +150,7 @@ async fn run(
         args: Vec::new(),
         cwd: cwd.map(str::to_owned),
         timeout_ms,
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     client::run_captured(req, Vec::new(), rx).await
@@ -178,7 +194,7 @@ async fn run_and_signal(
         args: Vec::new(),
         cwd: None,
         timeout_ms: None,
-        session: session.map(str::to_owned),
+        session: Some(session.map_or_else(default_session, str::to_owned)),
     };
     let (tx, rx) = mpsc::channel(1);
     let spawned = tokio::spawn(client::run_captured(req, Vec::new(), rx));
@@ -199,7 +215,7 @@ async fn run_stdin(
         args: Vec::new(),
         cwd: None,
         timeout_ms,
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     client::run_captured(req, stdin, rx).await
@@ -329,7 +345,7 @@ async fn stdin_forwarding() {
         args: vec![],
         cwd: None,
         timeout_ms: None,
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     let (rep, out, _) = client::run_captured(req, b"line-one\nline-two\n".to_vec(), rx)
@@ -486,7 +502,7 @@ async fn positional_args_reach_command() {
         args: vec!["a b".into(), "c".into()],
         cwd: None,
         timeout_ms: None,
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     let (rep, out, _) = client::run_captured(req, Vec::new(), rx).await.unwrap();
@@ -603,7 +619,7 @@ async fn timeout_while_reading_stdin() {
         args: vec![],
         cwd: None,
         timeout_ms: Some(1500),
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     // A stdin that never yields data or EOF keeps `cat` blocked in read, so
@@ -627,11 +643,11 @@ struct PendingStdin;
 
 impl tokio::io::AsyncRead for PendingStdin {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
         _buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Pending
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Pending
     }
 }
 
@@ -868,7 +884,7 @@ async fn daemon_error_surfaces_in_report() {
         args: vec![],
         cwd: None,
         timeout_ms: Some(10_000),
-        session: None,
+        session: Some(default_session()),
     };
     let (_tx, rx) = mpsc::channel(1);
     let (rep, ..) = client::run_captured(req, Vec::new(), rx).await.unwrap();
@@ -933,7 +949,7 @@ async fn push_pull_roundtrip() {
     let remote = format!("/tmp/sp-push-test-{}", std::process::id());
     let up = client::upload_request(
         harness().host.clone(),
-        shell_proxy::session::DEFAULT_NAME.to_owned(),
+        default_session(),
         &remote,
         None,
         None,
@@ -943,7 +959,7 @@ async fn push_pull_roundtrip() {
     assert_eq!(rep.code, 0, "push must succeed");
     let down = client::download_request(
         harness().host.clone(),
-        shell_proxy::session::DEFAULT_NAME.to_owned(),
+        default_session(),
         &remote,
         None,
         None,
@@ -961,7 +977,7 @@ async fn push_to_missing_dir_reports_error() {
     let remote = format!("/nonexistent-sp-test-{}/f", std::process::id());
     let up = client::upload_request(
         harness().host.clone(),
-        shell_proxy::session::DEFAULT_NAME.to_owned(),
+        default_session(),
         &remote,
         None,
         None,
@@ -1118,4 +1134,244 @@ async fn reconnect_preserves_session_state() {
         "/tmp",
         "session cwd must survive the reconnect"
     );
+}
+
+/// With PATH reduced to a directory without `cat`, the wrapper must still
+/// read and run the command and report its real exit code.
+#[tokio::test]
+async fn missing_path_tool_does_not_break_dispatch() {
+    let Some(_g) = guard().await else { return };
+    let s = unique_session("no-cat");
+    let (_, saved_path, _) = run_in(&s, "printf '%s' \"$PATH\"", None, None)
+        .await
+        .unwrap();
+    let saved = out_str(&saved_path);
+    assert!(!saved.is_empty(), "remote PATH must be readable");
+
+    let (rep, ..) = run_in(&s, "export PATH=/nonexistent", None, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.code, 0);
+
+    let (rep, out, _) = run_in(&s, "echo dispatch-ok", None, None).await.unwrap();
+    assert_eq!(rep.code, 0);
+    assert_eq!(out_str(&out).trim(), "dispatch-ok");
+
+    let (rep, out, err) = run_in(&s, "sp_no_such_cmd_zz", None, None).await.unwrap();
+    assert_eq!(rep.code, 127, "missing command must still surface 127");
+    assert_eq!(out, b"");
+    let e = out_str(&err);
+    assert!(
+        e.contains("sp_no_such_cmd_zz"),
+        "missing command must name itself on stderr: {e}"
+    );
+
+    let restore = format!("export PATH={}", client::shell_quote(&saved));
+    let (rep, ..) = run_in(&s, &restore, None, None).await.unwrap();
+    assert_eq!(rep.code, 0);
+    let (_, out, _) = run_in(&s, "echo \"$PATH\"", None, None).await.unwrap();
+    assert_eq!(out_str(&out), format!("{saved}\n"));
+}
+
+/// A user function replacing `printf` and an alias replacing `cd` must not
+/// break the wrapper: the hijack survives across calls, yet the command still
+/// runs, the cwd report is the real directory, and state keeps persisting.
+#[tokio::test]
+async fn user_builtin_hijack_does_not_corrupt_wrapper() {
+    let Some(_g) = guard().await else { return };
+    let s = unique_session("hijack");
+    let (rep, ..) = run_in(
+        &s,
+        "cd /tmp; printf() { builtin printf 'HIJACKED'; }; alias cd=true",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.code, 0);
+    assert_eq!(rep.cwd.as_deref(), Some("/tmp"));
+
+    let (rep, out, _) = run_in(
+        &s,
+        "export SP_HIJACK_MARK=kept; pwd; printf x; alias cd",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.code, 0);
+    let cwd = rep.cwd.clone().expect("cwd report must survive the hijack");
+    assert_eq!(cwd, "/tmp", "cwd report must be the real directory");
+    let text = out_str(&out);
+    assert!(
+        text.starts_with("/tmp\n"),
+        "command must run in the restored cwd: {text}"
+    );
+    assert!(
+        text.contains("HIJACKED"),
+        "the hijacking function must be restored into the user shell: {text}"
+    );
+    assert!(
+        text.contains("alias cd='true'"),
+        "the hijacking alias must be restored into the user shell: {text}"
+    );
+
+    let (rep, out, _) = run_in(&s, "echo \"[$SP_HIJACK_MARK]\"", None, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.code, 0);
+    assert_eq!(out_str(&out).trim(), "[kept]");
+}
+
+/// A signal trap must end the shell itself, not just the foreground child:
+/// a loop must abort promptly on Ctrl+C instead of running until timeout.
+#[tokio::test]
+async fn sigint_aborts_shell_loop() {
+    let Some(_g) = guard().await else { return };
+    let s = unique_session("loop-int");
+    let req = ExecRequest {
+        host: harness().host.clone(),
+        command: "while true; do sleep 0.2; done".into(),
+        args: Vec::new(),
+        cwd: None,
+        // Bound the remote side too: a regression that ignores INT must not
+        // leave an endless loop running on the host.
+        timeout_ms: Some(10_000),
+        session: Some(s),
+    };
+    let (tx, rx) = mpsc::channel(1);
+    let spawned = tokio::spawn(client::run_captured(req, Vec::new(), rx));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let started = Instant::now();
+    tx.send(Signal::Int).await.unwrap();
+    let (rep, ..) = tokio::time::timeout(Duration::from_secs(15), spawned)
+        .await
+        .expect("interrupted loop must not wedge the exec")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep.code, 130, "SIGINT should surface as 130");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "loop must abort promptly, took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A failure under persisted errexit must still flow through the wrapper
+/// epilogue: cwd and exported state of the failing command are kept.
+#[tokio::test]
+async fn errexit_failure_keeps_cwd_and_state() {
+    let Some(_g) = guard().await else { return };
+    let s = unique_session("errexit-state");
+    run_in(&s, "set -e", None, None).await.unwrap();
+    let (rep, out, _) = run_in(
+        &s,
+        "export SP_ERREXIT_MARK=kept; cd /tmp; false; echo unreachable",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(rep.code, 0, "false under errexit must fail");
+    assert_eq!(rep.cwd.as_deref(), Some("/tmp"));
+    let text = out_str(&out);
+    assert!(
+        !text.contains("unreachable"),
+        "errexit must abort the command list: {text}"
+    );
+
+    let (rep, out, _) = run_in(&s, "pwd; echo \"[$SP_ERREXIT_MARK]\"", None, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.code, 0);
+    let text = out_str(&out);
+    assert!(text.contains("/tmp"), "cwd must persist: {text}");
+    assert!(
+        text.contains("[kept]"),
+        "exported state must persist: {text}"
+    );
+}
+
+/// A local stdout whose reader is gone (e.g. `sp seq ... | head`) must end the
+/// run with 141 and no error, like standard tools dying of SIGPIPE.
+#[tokio::test]
+async fn broken_stdout_pipe_reports_sigpipe_code() {
+    let Some(_g) = guard().await else { return };
+    let req = ExecRequest {
+        host: harness().host.clone(),
+        command: "seq 1 200000".into(),
+        args: Vec::new(),
+        cwd: None,
+        timeout_ms: Some(30_000),
+        session: Some(default_session()),
+    };
+    let (_tx, rx) = mpsc::channel(1);
+    let stderr = RecordingSink::default();
+    let io = client::RunIo {
+        stdin: Box::new(tokio::io::empty()),
+        stdout: Box::new(BrokenPipeSink),
+        stderr: Box::new(stderr.clone()),
+    };
+    let rep = client::run(req, io, rx).await.unwrap();
+    assert_eq!(rep.code, 141, "broken stdout must report 128+SIGPIPE");
+    assert!(
+        rep.error.is_none(),
+        "broken stdout is not an error: {:?}",
+        rep.error
+    );
+    assert!(!rep.timed_out);
+    assert_eq!(stderr.bytes(), b"", "stderr must stay empty");
+}
+
+/// AsyncWrite sink failing every write like a stdout reader that exited.
+struct BrokenPipeSink;
+
+impl AsyncWrite for BrokenPipeSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::Error::new(
+            ErrorKind::BrokenPipe,
+            "broken pipe",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// AsyncWrite sink recording everything written to it.
+#[derive(Clone, Default)]
+struct RecordingSink(Arc<Mutex<Vec<u8>>>);
+
+impl RecordingSink {
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl AsyncWrite for RecordingSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
