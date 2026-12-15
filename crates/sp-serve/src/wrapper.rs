@@ -3,8 +3,10 @@
 //! Everything dynamic (command text, cwd, shell state, args) reaches bash
 //! through inherited fds, environment variables or argv - never through string
 //! interpolation into shell syntax, so there is no escaping layer to get wrong.
-//! The scripts are static files (include_str!) referencing the fixed child fd
-//! numbers documented in [`crate::child`].
+//! The scripts are static files referenced by the fixed child fd numbers
+//! documented in [`crate::child`]. They are embedded from `OUT_DIR`, where
+//! `build.rs` copies them with `\r` dropped, so a CRLF checkout cannot leak
+//! `\r` into the script bash parses.
 //!
 //! The report/dump pipe fds are inherited by everything the command spawns, so
 //! a surviving background job (`nohup foo &`) holds their write ends open and
@@ -21,7 +23,7 @@
 /// would. The last line closes the inherited rcfile fd: bash sources the
 /// rcfile through its own descriptor opened from /dev/fd, so this cannot
 /// truncate the rcfile itself, and the fd disappears before the command runs.
-pub const RC_BODY: &str = include_str!("rcfile.sh");
+pub const RC_BODY: &str = include_str!(concat!(env!("OUT_DIR"), "/rcfile.sh"));
 
 /// The `-c` body of the interactive bash running the user command
 /// (`wrapper.sh`).
@@ -77,11 +79,20 @@ pub const RC_BODY: &str = include_str!("rcfile.sh");
 ///   the persisted state and the restored option engages only at the end of the restore eval;
 /// - the only unrecoverable case is a SIGKILL aimed at this bash itself (or a user command that
 ///   `exec`s another program), which skips the EXIT trap and could never report anything anyway.
-pub const WRAPPER_BODY: &str = include_str!("wrapper.sh");
+pub const WRAPPER_BODY: &str = include_str!(concat!(env!("OUT_DIR"), "/wrapper.sh"));
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_scripts_are_lf_only() {
+        // CRLF reaches bash as part of the words and breaks the wrapper, so
+        // the embedded bodies must carry no `\r` on any platform.
+        for (name, body) in [("rcfile.sh", RC_BODY), ("wrapper.sh", WRAPPER_BODY)] {
+            assert!(!body.contains('\r'), "{name} contains CR");
+        }
+    }
 
     #[test]
     fn rcfile_restores_stderr_then_closes_the_temporary_fds() {
