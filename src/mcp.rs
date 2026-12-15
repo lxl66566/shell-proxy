@@ -1,6 +1,8 @@
 //! MCP server exposing the remote shell as `exec`, `read_file`/`write_file`
 //! and their base64 twins for binary content.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use base64::{
     Engine as _,
@@ -120,8 +122,11 @@ struct WriteFileBinaryParams {
     session: Option<String>,
 }
 
-#[derive(Clone, Default)]
-struct SpMcp;
+#[derive(Clone)]
+struct SpMcp {
+    /// Loaded once at startup: `config.toml` is reused for every tool call.
+    config: Arc<config::Config>,
+}
 
 #[tool_router]
 impl SpMcp {
@@ -136,8 +141,11 @@ impl SpMcp {
         params: Parameters<ExecParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let (host, session) =
-            resolve_target(params.0.host.as_deref(), params.0.session.as_deref())?;
+        let (host, session) = resolve_target(
+            &self.config,
+            params.0.host.as_deref(),
+            params.0.session.as_deref(),
+        )?;
         // Model-controlled input: an oversized value is a caller error, the
         // command must not run.
         let timeout_ms = params.0.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
@@ -176,8 +184,11 @@ impl SpMcp {
         &self,
         params: Parameters<ReadFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (host, session) =
-            resolve_target(params.0.host.as_deref(), params.0.session.as_deref())?;
+        let (host, session) = resolve_target(
+            &self.config,
+            params.0.host.as_deref(),
+            params.0.session.as_deref(),
+        )?;
         let req = client::download_request(
             host,
             session.as_str().to_owned(),
@@ -193,8 +204,11 @@ impl SpMcp {
         &self,
         params: Parameters<ReadFileBinaryParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (host, session) =
-            resolve_target(params.0.host.as_deref(), params.0.session.as_deref())?;
+        let (host, session) = resolve_target(
+            &self.config,
+            params.0.host.as_deref(),
+            params.0.session.as_deref(),
+        )?;
         let req = client::download_request(
             host,
             session.as_str().to_owned(),
@@ -210,8 +224,11 @@ impl SpMcp {
         &self,
         params: Parameters<WriteFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (host, session) =
-            resolve_target(params.0.host.as_deref(), params.0.session.as_deref())?;
+        let (host, session) = resolve_target(
+            &self.config,
+            params.0.host.as_deref(),
+            params.0.session.as_deref(),
+        )?;
         let req = client::upload_request(
             host,
             session.as_str().to_owned(),
@@ -227,8 +244,11 @@ impl SpMcp {
         &self,
         params: Parameters<WriteFileBinaryParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (host, session) =
-            resolve_target(params.0.host.as_deref(), params.0.session.as_deref())?;
+        let (host, session) = resolve_target(
+            &self.config,
+            params.0.host.as_deref(),
+            params.0.session.as_deref(),
+        )?;
         let content = BASE64
             .decode(params.0.content_b64.as_bytes())
             .map_err(|e| McpError::invalid_params(format!("content_b64: {e}"), None))?;
@@ -243,27 +263,35 @@ impl SpMcp {
     }
 }
 
-/// Tool arg > `SP_HOST` env > config file. An empty arg or a missing default
-/// host is a caller error.
-fn resolve_host(cli: Option<&str>) -> Result<String, McpError> {
+/// Tool arg > `SP_HOST` env > the loaded config's `host`. An empty arg or a
+/// missing default host is a caller error.
+fn resolve_host(config: &config::Config, cli: Option<&str>) -> Result<String, McpError> {
     if cli.is_some_and(str::is_empty) {
         return Err(McpError::invalid_params("host must not be empty", None));
     }
-    config::resolve_host(cli).map_err(|e| McpError::invalid_params(e.brief(), None))
+    config
+        .resolve_host(cli)
+        .map_err(|e| McpError::invalid_params(e.brief(), None))
 }
 
 /// Tool arg > `SP_SESSION` env > default; an invalid name from either source
 /// is a caller error.
-fn resolve_session(cli: Option<&str>) -> Result<SessionId, McpError> {
-    config::resolve_session(cli).map_err(|e| McpError::invalid_params(e.brief(), None))
+fn resolve_session(config: &config::Config, cli: Option<&str>) -> Result<SessionId, McpError> {
+    config
+        .resolve_session(cli)
+        .map_err(|e| McpError::invalid_params(e.brief(), None))
 }
 
 /// Resolve the target host and session shared by every tool.
 fn resolve_target(
+    config: &config::Config,
     host: Option<&str>,
     session: Option<&str>,
 ) -> Result<(String, SessionId), McpError> {
-    Ok((resolve_host(host)?, resolve_session(session)?))
+    Ok((
+        resolve_host(config, host)?,
+        resolve_session(config, session)?,
+    ))
 }
 
 /// A signal receiver that stays closed: the file tools have no console to
@@ -500,10 +528,13 @@ fn format_report(
 
 /// Serve MCP over stdio until the client disconnects.
 pub async fn run() -> Result<()> {
-    let server = SpMcp
-        .serve(rmcp::transport::stdio())
-        .await
-        .map_err(|e| anyhow::anyhow!("serve stdio: {e}"))?;
+    let config = config::load_config().map_err(|e| anyhow::anyhow!("{}", e.brief()))?;
+    let server = SpMcp {
+        config: Arc::new(config),
+    }
+    .serve(rmcp::transport::stdio())
+    .await
+    .map_err(|e| anyhow::anyhow!("serve stdio: {e}"))?;
     server
         .waiting()
         .await

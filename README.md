@@ -38,6 +38,9 @@ sp --timeout 60 make           # 超时退出码 124
 sp push patch.py /tmp/x.py     # 上传文件（local 为 `-` 时读 stdin）
 sp pull /etc/os-release -      # 下载文件（local 为 `-` 时写 stdout）
 sp doctor                      # 诊断本地/daemon/远端环境
+sp status                      # 查看 daemon 运行状态与版本
+sp daemon                      # 前台运行 daemon（排查启动问题）
+sp daemon stop                 # 停止运行中的 daemon（未运行时也返回 0），下一条命令自动拉起新 daemon
 sp -- status                   # 与子命令同名的远端命令：`--` 后原样作为远端命令
 
 # 多 session：--session（或环境变量 SP_SESSION）选择独立的状态桶
@@ -50,13 +53,17 @@ sp --session a cd /root && sp --session b cd /tmp
 
 session 名限 `[A-Za-z0-9._-]`、最长 64 字节，不指定时为 `default`；session 生命周期与 daemon 一致，daemon 退出即回到初始状态。
 
+Ctrl+C（以及 TERM/HUP）会立即中止当前远端命令（含 `while` / `for` 等复合命令），退出码按 128+n 上报，收尾仍回传 cwd 并保存 shell 状态；持久化的 `set -e` 在失败命令导致提前退出时同样保留 cwd 与状态。
+
 ## 架构
 
 ```
 sp CLI / MCP --IPC--> 本地 daemon（每主机一条 SSH 长连接 + 按 (host, session) 持久化 cwd/shell 状态）--> 远端 sp-serve --> bash
 ```
 
-daemon 不存在时自动拉起，并在连接后自动部署内嵌的 `sp-serve` 到远端（文件名带版本并做 sha256 校验），server 端零配置。无端口监听，认证与加密由 SSH 承担，known_hosts 匹配兼容 OpenSSH 通配符、hostkeyalias 与 @revoked 条目（host 证书不做 CA 验证，strict 下拒绝）；主机配置（别名、ProxyJump 等）复用 `ssh -G` 解析。持久化的 shell 状态包括 cwd、env、函数、alias、umask、shopt，各 session 独立分桶、互不影响。daemon 日志按大小滚动（10MB × 3 份）。
+daemon 不存在时自动拉起，并在连接后自动部署内嵌的 `sp-serve` 到远端（文件名带版本并做 sha256 校验），server 端零配置。无端口监听，认证与加密由 SSH 承担。主机配置（别名、端口、用户、IdentityFile、ProxyCommand、ProxyJump 等）复用 `ssh -G` 解析：ProxyJump 支持 `host:port` 与多跳链，不经本地 shell 拼接；ProxyCommand 的 `%h`/`%p`/`%r`/`%u` 展开后按平台命令解释器（`sh -c` 或 `cmd /C`）的引号规则转义。known_hosts 匹配兼容 OpenSSH 通配符、hostkeyalias 与 @revoked 条目（host 证书不做 CA 验证，strict 下拒绝）；Windows 下展开 `__PROGRAMDATA__`/`__PROFILE__` 占位符以读取系统级 known_hosts，配置中含空格的路径按实际存在的文件还原；sp 不写 known_hosts，缺失时按提示先手动 `ssh <host> true` 一次。持久化的 shell 状态包括 cwd、env、函数、alias、umask、shopt，各 session 独立分桶、互不影响。daemon 日志按大小滚动（10MB × 3 份）。
+
+daemon 生命周期：`sp daemon` 前台运行；`sp daemon stop` 让运行中的 daemon 回复确认后退出（释放 SSH 长连接与远端执行通道，远端状态文件保留），正在执行的远端命令随之被中止，其客户端报内部错误（退出码 254）；未运行时也返回 0，下一条命令会自动拉起新 daemon。`sp status` 与 `sp doctor` 打印 daemon 版本；版本与当前二进制不一致（或旧 daemon 不上报版本）时提示 daemon 已过期并可用 `sp daemon stop` 重启。
 
 ## MCP
 
@@ -83,7 +90,7 @@ log_level = "info"
 default_timeout_secs = 0   # CLI 命令默认超时（秒），0 = 不限时
 ```
 
-优先级：`--host` > `SP_HOST` > config.toml；认证优先 ssh-agent，其次 IdentityFile（加密私钥请加入 agent）。
+优先级：`--host` > `SP_HOST` > config.toml；认证优先 ssh-agent，其次 IdentityFile（加密私钥请加入 agent），ssh 配置里的 `IdentitiesOnly yes` 会跳过 agent，`IdentityAgent` 可指定 agent socket 或 `none`。
 
 session 优先级：`--session` / tool 参数 > `SP_SESSION` > `default`。
 
@@ -100,6 +107,7 @@ daemon 日志位于 `<config_dir>/shell-proxy/logs/daemon.log`，记录每条命
 - 本地输出管道断开（如 `sp ... | head`）时停止转发 stdin 并继续读完远端输出，远端命令不被杀死，客户端安静退出 141；与 ssh 断连杀远端不同（双击 Ctrl+C 本地强退 130）
 - `push` / `pull` 只传单个文件，不递归目录
 - `-f` 脚本与 MCP 文本工具仅支持 UTF-8（二进制用 `push` / `pull` 或 base64 工具）
+- wrapper 对内置命令的调用均加 `builtin` 前缀，以躲开用户函数/别名遮蔽；但 `builtin` 关键字自身无法防护——用户定义名为 `builtin` 的函数仍可能干扰 wrapper（保护 `builtin` 需先调用 `builtin`，循环无解）
 
 ## 测试
 

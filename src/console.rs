@@ -39,6 +39,24 @@ fn forward_bits(tx: &mpsc::Sender<Signal>, bits: u8) -> bool {
     true
 }
 
+/// Drain `pending`, delivering every accumulated signal bit. An empty drain
+/// means "nothing left, wait for the next signal", not "exit": the forwarder
+/// thread must survive across deliveries, since dropping the source would
+/// restore the default dispositions and a later Ctrl+C would kill the process
+/// instead of reaching the force-exit path. False only once the receiver is
+/// gone.
+fn drain_pending(tx: &mpsc::Sender<Signal>, pending: &PendingSignals) -> bool {
+    loop {
+        let ready = pending.take();
+        if ready == 0 {
+            return true;
+        }
+        if !forward_bits(tx, ready) {
+            return false;
+        }
+    }
+}
+
 /// Install handlers that forward SIGINT/SIGTERM to `tx`.
 ///
 /// Both platforms coalesce repeated signals into one pending delivery per
@@ -124,7 +142,7 @@ pub fn install(tx: mpsc::Sender<Signal>) -> Result<(), String> {
             if wait != WAIT_OBJECT_0 {
                 return;
             }
-            if !forward_bits(&tx, sink.pending.take()) {
+            if !drain_pending(&tx, &sink.pending) {
                 return;
             }
         }
@@ -149,14 +167,45 @@ pub fn install(tx: mpsc::Sender<Signal>) -> Result<(), String> {
                 SIGNAL_INT
             });
             // Deliver everything accumulated so far; `blocking_send` applies
-            // backpressure while new signals coalesce into `pending`.
-            loop {
-                let ready = pending.take();
-                if ready == 0 || !forward_bits(&tx, ready) {
-                    return;
-                }
+            // backpressure while new signals coalesce into `pending`. The
+            // thread lives as long as the process: exiting after one delivery
+            // would drop `signals`, and signal-hook then restores the default
+            // dispositions, so the next Ctrl+C would kill `sp` with the
+            // default behavior instead of the double-Ctrl+C force exit.
+            if !drain_pending(&tx, &pending) {
+                return;
             }
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_stays_alive_on_empty_and_stops_only_on_receiver_loss() {
+        // Capacity above the delivered bits so blocking_send never blocks.
+        let (tx, mut rx) = mpsc::channel(16);
+        let pending = PendingSignals::default();
+        // An idle drain must report "keep waiting", not "thread done"; the
+        // unix forwarder thread used to die exactly here after the first
+        // delivery, uninstalling the handlers.
+        assert!(drain_pending(&tx, &pending));
+        // Repeated bits of one kind coalesce into a single delivery.
+        pending.raise(SIGNAL_INT);
+        pending.raise(SIGNAL_INT);
+        pending.raise(SIGNAL_TERM);
+        assert!(drain_pending(&tx, &pending));
+        assert_eq!(rx.try_recv().unwrap(), Signal::Int);
+        assert_eq!(rx.try_recv().unwrap(), Signal::Term);
+        // Nothing left behind: still alive, still empty.
+        assert!(drain_pending(&tx, &pending));
+        assert!(rx.try_recv().is_err());
+        // The one real exit condition is the receiver going away.
+        drop(rx);
+        pending.raise(SIGNAL_TERM);
+        assert!(!drain_pending(&tx, &pending));
+    }
 }

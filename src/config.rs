@@ -57,6 +57,73 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Effective host: CLI arg > env > `self.host`.
+    ///
+    /// Every source is validated the same way; a value present but malformed
+    /// is an error rather than a silent fallback to a lower-precedence source.
+    pub fn resolve_host(&self, cli: Option<&str>) -> Result<String> {
+        if let Some(h) = cli {
+            return checked_host("--host", h.to_owned());
+        }
+        if let Ok(h) = std::env::var(ENV_HOST)
+            && !h.is_empty()
+        {
+            return checked_host(ENV_HOST, h);
+        }
+        match &self.host {
+            Some(h) => checked_host("config.toml host", h.clone()),
+            None => Err(Error::Config(format!(
+                "no host configured; pass --host, set {ENV_HOST}, or set `host` in {}",
+                app_dir().join("config.toml").display()
+            ))),
+        }
+    }
+
+    /// Effective session: CLI/tool arg > env > default.
+    ///
+    /// Sessions are daemon-lifetime state, not persisted configuration, so
+    /// there is no `config.toml` knob; the method keeps every target resolved
+    /// from one loaded [`Config`].
+    pub fn resolve_session(&self, cli: Option<&str>) -> Result<SessionId> {
+        let _ = self;
+        if let Some(s) = cli {
+            return SessionId::parse(s)
+                .map_err(|e| Error::Config(format!("invalid session name: {e}")));
+        }
+        if let Ok(s) = std::env::var(ENV_SESSION)
+            && !s.is_empty()
+        {
+            return SessionId::parse(&s).map_err(|e| Error::Config(format!("{ENV_SESSION}: {e}")));
+        }
+        Ok(SessionId::default())
+    }
+
+    /// Configured default command timeout in ms: `None` when 0 (unlimited).
+    /// Config-sourced values pass the same bound as `--timeout`.
+    pub fn default_timeout_ms(&self) -> Result<Option<u64>> {
+        if self.default_timeout_secs == 0 {
+            return Ok(None);
+        }
+        timeout_secs_to_ms(self.default_timeout_secs)
+            .map(Some)
+            .map_err(|e| Error::Config(format!("default_timeout_secs: {e}")))
+    }
+}
+
+/// Milliseconds for a timeout given in seconds, bounded by
+/// [`crate::MAX_TIMEOUT_MS`]; the error names the user-supplied seconds.
+pub fn timeout_secs_to_ms(secs: u64) -> std::result::Result<u64, String> {
+    secs.checked_mul(1000)
+        .filter(|ms| *ms <= crate::MAX_TIMEOUT_MS)
+        .ok_or_else(|| {
+            format!(
+                "timeout of {secs}s exceeds the maximum of {}s (24 h)",
+                crate::MAX_TIMEOUT_MS / 1000
+            )
+        })
+}
+
 /// Per-user application directory.
 ///
 /// `$XDG_CONFIG_HOME/shell-proxy` when `XDG_CONFIG_HOME` is set to an
@@ -166,25 +233,14 @@ fn checked_host(source: &str, host: String) -> Result<String> {
 
 /// Resolve the effective host: CLI arg > env > config file.
 ///
-/// Every source is validated the same way; a value present but malformed is
-/// an error rather than a silent fallback to a lower-precedence source.
+/// Loads `config.toml` only when the value actually comes from it; see
+/// [`Config::resolve_host`] for the per-source validation.
 pub fn resolve_host(cli: Option<&str>) -> Result<String> {
-    if let Some(h) = cli {
-        return checked_host("--host", h.to_owned());
+    let from_env = std::env::var(ENV_HOST).is_ok_and(|h| !h.is_empty());
+    if cli.is_some() || from_env {
+        return Config::default().resolve_host(cli);
     }
-    if let Ok(h) = std::env::var(ENV_HOST)
-        && !h.is_empty()
-    {
-        return checked_host(ENV_HOST, h);
-    }
-    let config_host = load_config()?.host;
-    match config_host {
-        Some(h) => checked_host("config.toml host", h),
-        None => Err(Error::Config(format!(
-            "no host configured; pass --host, set {ENV_HOST}, or set `host` in {}",
-            app_dir().join("config.toml").display()
-        ))),
-    }
+    load_config()?.resolve_host(None)
 }
 
 /// Resolve the effective session: CLI/tool arg > env > default.
@@ -193,15 +249,7 @@ pub fn resolve_host(cli: Option<&str>) -> Result<String> {
 /// is no config.toml knob. An invalid value from any source is an error, not
 /// a silent fallback: a typo would silently split one session in two.
 pub fn resolve_session(cli: Option<&str>) -> Result<SessionId> {
-    if let Some(s) = cli {
-        return SessionId::parse(s).map_err(|e| Error::Config(format!("invalid session name: {e}")));
-    }
-    if let Ok(s) = std::env::var(ENV_SESSION)
-        && !s.is_empty()
-    {
-        return SessionId::parse(&s).map_err(|e| Error::Config(format!("{ENV_SESSION}: {e}")));
-    }
-    Ok(SessionId::default())
+    Config::default().resolve_session(cli)
 }
 
 #[cfg(test)]
@@ -322,6 +370,28 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
             None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
         }
+    }
+
+    #[test]
+    fn default_timeout_ms_accepts_zero_and_bounds_large_values() {
+        let unlimited = Config {
+            default_timeout_secs: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.default_timeout_ms().unwrap(), None);
+        let two_minutes = Config {
+            default_timeout_secs: 120,
+            ..Config::default()
+        };
+        assert_eq!(two_minutes.default_timeout_ms().unwrap(), Some(120_000));
+        let over = crate::MAX_TIMEOUT_MS / 1000 + 1;
+        let too_big = Config {
+            default_timeout_secs: over,
+            ..Config::default()
+        };
+        let err = too_big.default_timeout_ms().unwrap_err().to_string();
+        assert!(err.contains(&format!("timeout of {over}s")), "{err}");
+        assert!(err.contains("default_timeout_secs"), "{err}");
     }
 
     #[test]

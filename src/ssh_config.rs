@@ -709,6 +709,7 @@ fn parse_jump_hop(
     let (user_part, authority) = raw
         .rsplit_once('@')
         .map_or((None, raw), |(u, h)| (Some(u), h));
+    let colons = authority.matches(':').count();
     let (host_field, port_field) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
@@ -718,9 +719,18 @@ fn parse_jump_hop(
             None if tail.is_empty() => (host, None),
             None => return Err(format!("unexpected text after ']' in proxyjump {raw:?}")),
         }
-    } else if authority.matches(':').count() == 1 {
+    } else if colons == 1 {
         let (host, p) = authority.split_once(':').unwrap_or((authority, ""));
         (host, Some(p))
+    } else if colons >= 2 && authority.parse::<std::net::Ipv6Addr>().is_err() {
+        // Bracketless with 2+ colons can only be a bare IPv6 literal
+        // (`::1`, `fe80::1`, also full 8-group form). Anything else (`a:b:c`)
+        // is a typo that ssh would only report when parsing the destination,
+        // so reject it here with a clear error instead of passing it through
+        // as a hostname. Zone-scoped literals (`fe80::1%eth0`) need brackets.
+        return Err(format!(
+            "hop {raw:?} has multiple ':' but is neither bracketed nor an IPv6 address"
+        ));
     } else {
         // Bare IPv6 literal or plain host without a port.
         (authority, None)
@@ -1121,6 +1131,30 @@ connecttimeout none
             "--",
             "::1",
         ]);
+    }
+
+    #[test]
+    fn proxy_jump_argv_keeps_bare_ipv6_and_rejects_colon_garbage() {
+        // Bracketless IPv6 literals carry 2+ colons and must stay bare hosts,
+        // not host:port (compressed, full 8-group, and v4-mapped forms).
+        for hop in [
+            "::1",
+            "fe80::1",
+            "2001:db8::2:1",
+            "1:2:3:4:5:6:7:8",
+            "::ffff:1.2.3.4",
+        ] {
+            let argv = proxy_jump_argv(hop, "ex.org", 22, "root").unwrap();
+            assert_eq!(argv.last().map(String::as_str), Some(hop), "hop {hop:?}");
+        }
+        // `a:b:c` is neither host:port nor an address; ssh would only fail
+        // later when parsing the destination, so it is rejected locally.
+        for hop in ["a:b:c", "fe80:::1", "example.com:22:443"] {
+            assert!(
+                proxy_jump_argv(hop, "ex.org", 22, "root").is_err(),
+                "hop {hop:?} must be rejected"
+            );
+        }
     }
 
     #[test]

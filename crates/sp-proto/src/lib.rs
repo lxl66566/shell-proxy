@@ -166,6 +166,9 @@ pub struct ExitReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pong {
     pub pid: u32,
+    /// Peer version; `None` from peers that predate version reporting.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Frame kinds, initiator to responder.
@@ -177,6 +180,7 @@ pub enum ExecKind {
     StdinEof = 3,
     Signal = 4,
     Ping = 5,
+    Shutdown = 6,
 }
 
 /// Frame kinds, responder to initiator.
@@ -199,6 +203,7 @@ impl TryFrom<u8> for ExecKind {
             3 => ExecKind::StdinEof,
             4 => ExecKind::Signal,
             5 => ExecKind::Ping,
+            6 => ExecKind::Shutdown,
             _ => return Err(Error::Protocol(format!("bad exec frame kind {v:#x}"))),
         })
     }
@@ -228,6 +233,9 @@ pub enum ExecFrame<E = ExecRequest> {
     StdinEof,
     Signal(Signal),
     Ping,
+    /// Ask the peer to shut down (IPC hop only). The peer answers with
+    /// [`EventFrame::Pong`] and then exits.
+    Shutdown,
 }
 
 /// One decoded responder frame.
@@ -360,6 +368,28 @@ impl EventDecoder {
         }
         Ok(())
     }
+
+    /// Bytes held for an incomplete frame; `0` when the decoder sits on a
+    /// frame boundary.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Verify the stream ended on a frame boundary.
+    ///
+    /// Call at clean EOF: buffered bytes mean the peer died mid-frame, which
+    /// [`EventDecoder::push`] alone cannot distinguish from a clean close.
+    pub fn finish(&self) -> Result<()> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Protocol(format!(
+                "connection closed mid-frame: {} buffered bytes of an incomplete frame",
+                self.buf.len()
+            )))
+        }
+    }
 }
 
 /// Split one complete responder frame off the front of `data`; `None` while
@@ -384,6 +414,7 @@ fn decode_exec<E: DeserializeOwned>(kind: ExecKind, payload: Vec<u8>) -> Result<
         ExecKind::StdinEof => ExecFrame::StdinEof,
         ExecKind::Signal => ExecFrame::Signal(json(&payload)?),
         ExecKind::Ping => ExecFrame::Ping,
+        ExecKind::Shutdown => ExecFrame::Shutdown,
     })
 }
 
@@ -408,6 +439,7 @@ pub fn encode_exec_frame_into<E: Serialize>(buf: &mut Vec<u8>, frame: &ExecFrame
         ExecFrame::StdinEof => push_raw_frame(buf, ExecKind::StdinEof as u8, &[]),
         ExecFrame::Signal(s) => encode_json_frame(buf, ExecKind::Signal as u8, s),
         ExecFrame::Ping => push_raw_frame(buf, ExecKind::Ping as u8, &[]),
+        ExecFrame::Shutdown => push_raw_frame(buf, ExecKind::Shutdown as u8, &[]),
     }
 }
 
@@ -518,6 +550,7 @@ mod tests {
             ExecFrame::StdinEof,
             ExecFrame::Signal(Signal::Int),
             ExecFrame::Ping,
+            ExecFrame::Shutdown,
         ];
         let mut buf = Vec::new();
         for f in &frames {
@@ -537,8 +570,9 @@ mod tests {
                 },
                 (ExecFrame::StdinData(a), ExecFrame::StdinData(b)) => assert_eq!(a, b),
                 (ExecFrame::Signal(a), ExecFrame::Signal(b)) => assert_eq!(a, b),
-                (ExecFrame::StdinEof, ExecFrame::StdinEof) | (ExecFrame::Ping, ExecFrame::Ping) => {
-                },
+                (ExecFrame::StdinEof, ExecFrame::StdinEof)
+                | (ExecFrame::Ping, ExecFrame::Ping)
+                | (ExecFrame::Shutdown, ExecFrame::Shutdown) => {},
                 (a, b) => panic!("frame kind mismatch: {a:?} vs {b:?}"),
             }
         }
@@ -750,6 +784,35 @@ mod tests {
             ExecFrame::StdinData(d) => assert_eq!(d, payload),
             _ => panic!("wrong frame"),
         }
+    }
+
+    #[test]
+    fn pong_version_is_optional_on_the_wire() {
+        // Wire compat: daemons older than the version handshake send only `pid`.
+        let old: Pong = serde_json::from_str(r#"{"pid":7}"#).unwrap();
+        assert_eq!(old.pid, 7);
+        assert_eq!(old.version, None);
+        let new: Pong = serde_json::from_str(r#"{"pid":7,"version":"0.3.2"}"#).unwrap();
+        assert_eq!(new.version.as_deref(), Some("0.3.2"));
+    }
+
+    #[test]
+    fn decoder_finish_flags_a_partial_frame_and_accepts_a_boundary() {
+        let wire = encode_event_frame(&EventFrame::Stdout(Bytes::from_static(b"hello"))).unwrap();
+        let mut dec = EventDecoder::new();
+        let mut out = Vec::new();
+        dec.push(Bytes::copy_from_slice(&wire[..wire.len() - 1]), &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(dec.pending_bytes(), wire.len() - 1);
+        let err = dec.finish().unwrap_err();
+        assert!(err.to_string().contains("mid-frame"), "{err}");
+
+        let mut dec = EventDecoder::new();
+        dec.push(Bytes::copy_from_slice(&wire), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(dec.pending_bytes(), 0);
+        dec.finish().unwrap();
     }
 
     #[test]

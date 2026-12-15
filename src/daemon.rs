@@ -23,9 +23,9 @@ use spdlog::{
     sink::{RotatingFileSink, RotationPolicy},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::{Mutex, Notify, mpsc},
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
@@ -67,6 +67,14 @@ const IPC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bounded queue depth of the daemon's per-exec output lanes.
 const EXEC_CHANNEL_CAP: usize = 16;
+
+/// Bound on one batched IPC write: queued responder frames are coalesced into
+/// a reused scratch buffer until it reaches this size, then written with one
+/// `write_all` so large outputs avoid a syscall per frame.
+const WRITE_BATCH_MAX: usize = 256 * 1024;
+
+/// Longest command text kept in the per-exec log fields.
+const LOG_FIELD_MAX: usize = 300;
 
 /// Depth of the ordered stdin lane to the engine (64 KiB reads).
 const STDIN_LANE_CAP: usize = 64;
@@ -157,6 +165,10 @@ struct Shared {
     sessions: Mutex<HashMap<SessionKey, SessionEntry>>,
     /// Monotonic stamp used to order host/session LRU eviction.
     access_seq: AtomicU64,
+    /// Wakes the accept loop to exit on `sp daemon stop`; `notify_one`
+    /// stores a permit, so a request arriving between select iterations is
+    /// not lost.
+    shutdown: Notify,
 }
 
 impl Shared {
@@ -194,9 +206,17 @@ pub async fn run() -> Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_secs);
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let idle_now = Arc::new(tokio::sync::Notify::new());
+    let idle_now = Arc::new(Notify::new());
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
-    loop {
+    let outcome: Result<()> = loop {
+        // Reap finished connections without blocking; `join_next` cannot live
+        // in the select below because it borrows the set mutably.
+        while let Some(res) = conn_tasks.try_join_next() {
+            if let Err(e) = res {
+                warn!("connection task failed: {e}");
+            }
+        }
         // None while connections are active, or when an absurd SP_IDLE_SECS
         // overflows the clock: without a representable deadline the daemon
         // simply never idles out.
@@ -206,6 +226,14 @@ pub async fn run() -> Result<()> {
             None
         };
         tokio::select! {
+            // Biased so an explicit shutdown wins over a simultaneous accept
+            // or idle expiry: every arm exits anyway, and a fixed order keeps
+            // the shutdown path deterministic.
+            biased;
+            () = shared.shutdown.notified() => {
+                info!("shutdown requested, exiting");
+                break Ok(());
+            },
             res = listener.accept() => {
                 let stream = match res {
                     Ok(s) => s,
@@ -215,12 +243,12 @@ pub async fn run() -> Result<()> {
                         // as the bind failure above.
                         let err = Error::Daemon(format!("accept on {sock_path}: {e}"));
                         error!("daemon exiting: {err}");
-                        return Err(err);
+                        break Err(err);
                     },
                 };
                 let shared = Arc::clone(&shared);
                 let guard = ActiveGuard::acquire(&active, &idle_now);
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     let _guard = guard;
                     if let Err(e) = handle_conn(stream, shared).await {
                         info!("connection ended: {e}");
@@ -236,13 +264,25 @@ pub async fn run() -> Result<()> {
                 }
             }, if deadline.is_some() => {
                 info!("idle timeout reached, exiting");
-                return Ok(());
+                break Ok(());
             }
             () = idle_now.notified(), if deadline.is_none() => {
                 // Last connection finished; loop again to re-arm the timer.
             }
         }
-    }
+    };
+    // Stop accepting first so clients see the endpoint go away promptly.
+    drop(listener);
+    // Abort in-flight connections and wait for them to unwind: dropping a
+    // connection future closes its client socket and aborts its reader task,
+    // so no task outlives the daemon. The runtime would drop them on process
+    // exit anyway; draining keeps an in-process caller clean.
+    conn_tasks.abort_all();
+    while conn_tasks.join_next().await.is_some() {}
+    // Drop host SSH connections so remote exec channels close. Session state
+    // files live on the remote filesystem and stay untouched.
+    shared.hosts.lock().await.clear();
+    outcome
 }
 
 /// Counts one live connection; the last drop wakes the accept loop so the
@@ -250,14 +290,11 @@ pub async fn run() -> Result<()> {
 /// the counter underflows and the daemon never idles out.
 struct ActiveGuard {
     active: Arc<std::sync::atomic::AtomicUsize>,
-    idle_now: Arc<tokio::sync::Notify>,
+    idle_now: Arc<Notify>,
 }
 
 impl ActiveGuard {
-    fn acquire(
-        active: &Arc<std::sync::atomic::AtomicUsize>,
-        idle_now: &Arc<tokio::sync::Notify>,
-    ) -> Self {
+    fn acquire(active: &Arc<std::sync::atomic::AtomicUsize>, idle_now: &Arc<Notify>) -> Self {
         active.fetch_add(1, Ordering::SeqCst);
         Self {
             active: Arc::clone(active),
@@ -279,14 +316,30 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     shared: Arc<Shared>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    // Single writer task keeps frame writes ordered.
+    // Single writer task keeps frame writes ordered; already-queued frames are
+    // coalesced into a reused scratch buffer, so large outputs do not pay one
+    // write per frame.
     let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(EXEC_CHANNEL_CAP);
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
+        let mut scratch: Vec<u8> = Vec::new();
         while let Some(frame) = out_rx.recv().await {
-            if sp_proto::write_event_frame(&mut writer, &frame)
-                .await
-                .is_err()
-            {
+            scratch.clear();
+            if sp_proto::encode_event_frame_into(&mut scratch, &frame).is_err() {
+                break;
+            }
+            while scratch.len() < WRITE_BATCH_MAX {
+                let Ok(next) = out_rx.try_recv() else { break };
+                if sp_proto::encode_event_frame_into(&mut scratch, &next).is_err() {
+                    // Unreachable today (payloads are bounded by MAX_PAYLOAD
+                    // and frame_header rejects oversize): a frame that will not
+                    // encode makes the stream unusable, but the frames already
+                    // in scratch are valid and must not be dropped with it —
+                    // flush them, then stop.
+                    let _ = writer.write_all(&scratch).await;
+                    return;
+                }
+            }
+            if writer.write_all(&scratch).await.is_err() {
                 break;
             }
         }
@@ -310,11 +363,17 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let Some(frame) = frame else { break };
         match frame {
             ExecFrame::Ping => {
-                let _ = out_tx
-                    .send(EventFrame::Pong(Pong {
-                        pid: std::process::id(),
-                    }))
-                    .await;
+                let _ = out_tx.send(pong()).await;
+            },
+            ExecFrame::Shutdown => {
+                // Acknowledge the request and let the writer task flush the
+                // reply before waking the accept loop, so the requester knows
+                // the daemon accepted the stop.
+                let _ = out_tx.send(pong()).await;
+                drop(out_tx);
+                let _ = writer_task.await;
+                shared.shutdown.notify_one();
+                return Ok(());
             },
             // One exec per connection: stdin forwarding interleaves with the
             // engine, so the connection is closed after it finishes.
@@ -326,7 +385,17 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             _ => {},
         }
     }
+    drop(out_tx);
     Ok(())
+}
+
+/// Liveness reply: the daemon pid and the crate version, which clients
+/// compare against their own to flag a stale daemon.
+fn pong() -> EventFrame {
+    EventFrame::Pong(Pong {
+        pid: std::process::id(),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+    })
 }
 
 /// Control frames extracted by the client-frame reader task. Stdin frames are
@@ -350,7 +419,7 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
     out_tx: &mpsc::Sender<EventFrame>,
 ) {
     let started = Instant::now();
-    let cmd_log = abbreviate(&req.command);
+    let cmd_log = format!("{:?}", sp_proto::abbreviate(&req.command, LOG_FIELD_MAX));
     // Bound the host string before it can enter logs or map keys.
     let host = req.host;
     if host.len() > MAX_HOST_NAME_LEN {
@@ -456,15 +525,14 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
 
     // Client lanes start before the session-lock wait: signals and client
     // disconnect must be visible while the request is queued.
-    let (inputs, mut ctrl_rx, frame_reader) = spawn_client_lanes(reader);
+    let (inputs, mut ctrl_rx, mut frame_reader) = spawn_client_lanes(reader);
 
     let guard = match wait_for_session_lock(&sess, &mut ctrl_rx, out_tx, &host, &session, &cmd_log)
         .await
     {
         Ok(guard) => guard,
         Err(end) => {
-            frame_reader.abort();
-            let _ = frame_reader.await;
+            frame_reader.cancel().await;
             match end {
                 QueueEnd::Signalled(sig) => {
                     let code = signal_exit_code(sig);
@@ -570,8 +638,7 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
     // Teardown order: stop the client-frame reader (it owns the stdin lane
     // send end and may be parked on a silent pipe), then join the output
     // bridge so its byte counters are final before logging.
-    frame_reader.abort();
-    let _ = frame_reader.await;
+    frame_reader.cancel().await;
     let _ = bridge.await;
 
     let evict = outcome.is_err() && conn.conn.is_closed();
@@ -702,13 +769,32 @@ fn log_exec_summary(
     );
 }
 
+/// Join handle of the client-frame reader task.
+///
+/// Dropping the handle aborts the task, so an aborted execution never leaves
+/// it parked on a live client connection.
+struct FrameReaderTask(JoinHandle<()>);
+
+impl FrameReaderTask {
+    async fn cancel(&mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for FrameReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Spawn the client-frame reader task and return the lanes it feeds.
 ///
 /// Stdin frames go to a bounded ordered lane (backpressure reaches the client
 /// pipe); signals and pings go to [`CtrlEvent`] so they are handled even while
 /// the stdin lane is full. The reader starts before the session lock wait, so
 /// a queued request can be cancelled by a signal or client disconnect.
-fn spawn_client_lanes<S>(reader: S) -> (EngineInputs, mpsc::Receiver<CtrlEvent>, JoinHandle<()>)
+fn spawn_client_lanes<S>(reader: S) -> (EngineInputs, mpsc::Receiver<CtrlEvent>, FrameReaderTask)
 where
     S: AsyncRead + Unpin + Send + 'static,
 {
@@ -749,6 +835,10 @@ where
                         .await;
                     return;
                 },
+                // Shutdown is only valid on an idle connection.
+                Ok(Some(ExecFrame::Shutdown)) => {
+                    debug!("ignoring Shutdown frame during an execution");
+                },
                 Ok(None) => {
                     // Notify the control loop first: queuing EOF on a full
                     // stdin lane would otherwise delay disconnect handling.
@@ -773,7 +863,7 @@ where
             sig_tx,
         },
         ctrl_rx,
-        task,
+        FrameReaderTask(task),
     )
 }
 
@@ -826,11 +916,7 @@ async fn wait_for_session_lock<'a>(
             ctrl = ctrl_rx.recv() => match ctrl {
                 Some(CtrlEvent::Signal(sig)) => return Err(QueueEnd::Signalled(sig)),
                 Some(CtrlEvent::Ping) => {
-                    let _ = out_tx
-                        .send(EventFrame::Pong(Pong {
-                            pid: std::process::id(),
-                        }))
-                        .await;
+                    let _ = out_tx.send(pong()).await;
                 },
                 // Client disconnect or reader task ended without a verdict.
                 Some(CtrlEvent::ClientGone) | None => return Err(QueueEnd::ClientGone),
@@ -949,11 +1035,7 @@ async fn run_engine(
                         }
                     },
                     Some(CtrlEvent::Ping) => {
-                        let _ = out_tx
-                            .send(EventFrame::Pong(Pong {
-                                pid: std::process::id(),
-                            }))
-                            .await;
+                        let _ = out_tx.send(pong()).await;
                     },
                     Some(CtrlEvent::ClientGone) => {
                         warn!(
@@ -993,19 +1075,6 @@ async fn run_engine(
                 )));
             }
         }
-    }
-}
-
-fn abbreviate(s: &str) -> String {
-    const MAX: usize = 300;
-    if s.len() <= MAX {
-        format!("{s:?}")
-    } else {
-        format!(
-            "{:?}...(total {} bytes)",
-            sp_proto::truncate_utf8(s, MAX),
-            s.len()
-        )
     }
 }
 
@@ -1188,5 +1257,45 @@ impl From<config::LogLevel> for LevelFilter {
             config::LogLevel::Warn => LevelFilter::MoreSevereEqual(Level::Warn),
             config::LogLevel::Error => LevelFilter::MoreSevereEqual(Level::Error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ping_and_shutdown_reply_with_version_then_signal_exit() {
+        let shared = Arc::new(Shared::default());
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { handle_conn(server, shared).await }
+        });
+        let (mut reader, mut writer) = tokio::io::split(client);
+
+        sp_proto::write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::Ping)
+            .await
+            .unwrap();
+        let Some(EventFrame::Pong(pong)) = sp_proto::read_event_frame(&mut reader).await.unwrap()
+        else {
+            panic!("expected a pong reply");
+        };
+        assert_eq!(pong.pid, std::process::id());
+        assert_eq!(pong.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
+        sp_proto::write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::Shutdown)
+            .await
+            .unwrap();
+        let Some(EventFrame::Pong(_)) = sp_proto::read_event_frame(&mut reader).await.unwrap()
+        else {
+            panic!("expected a shutdown acknowledgement");
+        };
+        task.await.unwrap().unwrap();
+        // The permit is stored, so an accept loop that starts waiting after
+        // the request still wakes immediately.
+        tokio::time::timeout(Duration::from_secs(1), shared.shutdown.notified())
+            .await
+            .expect("shutdown must be notified");
     }
 }

@@ -310,11 +310,13 @@ async fn execute(
                     // the daemon does not ping today.
                     let _ = ping_tx.try_send(EventFrame::Pong(sp_proto::Pong {
                         pid: std::process::id(),
+                        version: None,
                     }));
                 },
                 // One exec per process; a second request is a protocol
                 // violation. It is ignored, but not silently.
                 Ok(Some(ExecFrame::Exec(_))) => log("ignoring a second Exec frame"),
+                Ok(Some(ExecFrame::Shutdown)) => log("ignoring Shutdown frame"),
                 Ok(None) => {
                     let _ = ctrl_tx.send(Ctrl::Closed).await;
                     break;
@@ -592,8 +594,9 @@ impl Signals {
 /// the caller keeps the previous value). Overflow still drains and scans for
 /// the terminator, so neither a mid-write wrapper sees EPIPE nor a background
 /// job holding the pipe stalls the drain; the child keeps its real exit code.
-/// A partial report is discarded, never persisted: a truncated cwd or state
-/// dump (bash source) would corrupt the session.
+/// An EOF-truncated report is accepted by design (e.g. the wrapper `exec`ed
+/// away mid-report); the `None` cases above are the only ones where the caller
+/// keeps the previous value.
 async fn read_pipe(
     mut r: tokio::net::unix::pipe::Receiver,
     cap: usize,

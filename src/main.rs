@@ -60,8 +60,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Sub {
-    /// Run the resident daemon in the foreground
-    Daemon,
+    /// Run the resident daemon in the foreground, or control a running one
+    Daemon {
+        #[command(subcommand)]
+        sub: Option<DaemonSub>,
+    },
     /// Run as an MCP server on stdio
     Mcp,
     /// Check whether the daemon is running
@@ -82,6 +85,12 @@ enum Sub {
     },
     /// Show local and remote environment diagnostics
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum DaemonSub {
+    /// Stop the running daemon (a no-op when none is running)
+    Stop,
 }
 
 fn main() -> ExitCode {
@@ -150,13 +159,16 @@ fn read_stdin_script(cli: &Cli) -> std::io::Result<Option<String>> {
 
 async fn async_main(cli: Cli, stdin_script: Option<String>) -> ExitCode {
     match &cli.sub {
-        Some(Sub::Daemon) => match shell_proxy::daemon::run().await {
+        Some(Sub::Daemon { sub: None }) => match shell_proxy::daemon::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("sp: daemon error: {}", e.brief());
                 ExitCode::from(EXIT_INTERNAL)
             },
         },
+        Some(Sub::Daemon {
+            sub: Some(DaemonSub::Stop),
+        }) => run_daemon_stop().await,
         Some(Sub::Mcp) => match shell_proxy::mcp::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -164,9 +176,10 @@ async fn async_main(cli: Cli, stdin_script: Option<String>) -> ExitCode {
                 ExitCode::from(EXIT_INTERNAL)
             },
         },
-        Some(Sub::Status) => match client::ping().await {
-            Ok(pid) => {
-                println!("daemon running (pid {pid})");
+        Some(Sub::Status) => match client::ping_info().await {
+            Ok(pong) => {
+                println!("daemon running (pid {})", pong.pid);
+                print_daemon_version(pong.version.as_deref());
                 ExitCode::SUCCESS
             },
             Err(e) => {
@@ -181,19 +194,59 @@ async fn async_main(cli: Cli, stdin_script: Option<String>) -> ExitCode {
     }
 }
 
-/// Resolve host and session (CLI arg > env > config/default) or print the
-/// error and bail with the internal exit code. Every exec-like subcommand
-/// resolves both the same way.
-fn resolve_target(cli: &Cli) -> Option<(String, String)> {
+/// `sp daemon stop`: zero when the daemon is stopped or was not running.
+async fn run_daemon_stop() -> ExitCode {
+    match client::stop().await {
+        Ok(client::StopOutcome::NotRunning) => {
+            println!("daemon not running");
+            ExitCode::SUCCESS
+        },
+        Ok(client::StopOutcome::Stopped { pid, .. }) => {
+            println!("daemon stopped (pid {pid})");
+            ExitCode::SUCCESS
+        },
+        Err(e) => {
+            eprintln!("sp: {e}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+/// Print the daemon version and, when it differs from this binary (or the
+/// daemon predates version reporting), a one-line restart hint.
+fn print_daemon_version(version: Option<&str>) {
+    const SELF_VERSION: &str = env!("CARGO_PKG_VERSION");
+    match version {
+        Some(v) if v == SELF_VERSION => println!("daemon version: {v}"),
+        Some(v) => {
+            println!("daemon version: {v}");
+            println!(
+                "hint: the running daemon is stale (version {v}, this binary is {SELF_VERSION}); \
+                 restart it with `sp daemon stop`"
+            );
+        },
+        None => {
+            println!("daemon version: unknown (the daemon predates version reporting)");
+            println!(
+                "hint: the running daemon is stale (this binary is {SELF_VERSION}); restart it \
+                 with `sp daemon stop`"
+            );
+        },
+    }
+}
+
+/// Resolve host and session (CLI arg > env > config/default) from one loaded
+/// config or print the error and bail with the internal exit code.
+fn resolve_target(cli: &Cli, cfg: &config::Config) -> Option<(String, String)> {
     let fail = |e: Error| {
         eprintln!("sp: {e}");
         None
     };
-    let host = match config::resolve_host(cli.host.as_deref()) {
+    let host = match cfg.resolve_host(cli.host.as_deref()) {
         Ok(h) => h,
         Err(e) => return fail(e),
     };
-    let session = match config::resolve_session(cli.session.as_deref()) {
+    let session = match cfg.resolve_session(cli.session.as_deref()) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -207,10 +260,18 @@ struct ExecTarget {
     timeout_ms: Option<u64>,
 }
 
-/// Resolve target and effective timeout; prints the error and returns `None`.
+/// Resolve target and effective timeout, loading `config.toml` once per
+/// invocation; prints the error and returns `None`.
 fn resolve_exec_target(cli: &Cli) -> Option<ExecTarget> {
-    let (host, session) = resolve_target(cli)?;
-    let timeout_ms = match effective_timeout_ms(cli) {
+    let cfg = match config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sp: {e}");
+            return None;
+        },
+    };
+    let (host, session) = resolve_target(cli, &cfg)?;
+    let timeout_ms = match effective_timeout_ms(cli, &cfg) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("sp: {e}");
@@ -247,40 +308,23 @@ fn parse_session(s: &str) -> Result<String, String> {
 /// they never reach the daemon's deadline arithmetic.
 fn parse_timeout_secs(s: &str) -> Result<u64, String> {
     let secs = s.parse::<u64>().map_err(|e| e.to_string())?;
-    timeout_secs_to_ms(secs)?;
+    config::timeout_secs_to_ms(secs)?;
     Ok(secs)
-}
-
-/// Convert seconds to milliseconds within [`shell_proxy::MAX_TIMEOUT_MS`],
-/// naming the user-supplied seconds on overflow or an oversized value.
-fn timeout_secs_to_ms(secs: u64) -> Result<u64, String> {
-    secs.checked_mul(1000)
-        .filter(|ms| *ms <= shell_proxy::MAX_TIMEOUT_MS)
-        .ok_or_else(|| {
-            format!(
-                "timeout of {secs}s exceeds the maximum of {}s (24 h)",
-                shell_proxy::MAX_TIMEOUT_MS / 1000
-            )
-        })
 }
 
 /// Effective command timeout in ms: an explicit `--timeout` wins, otherwise
 /// the config's `default_timeout_secs` applies (0 = no timeout). Config-sourced
 /// values pass the same bound as `--timeout`.
-fn effective_timeout_ms(cli: &Cli) -> shell_proxy::Result<Option<u64>> {
-    let secs = if let Some(secs) = cli.timeout {
-        secs
-    } else {
-        let secs = config::load_config()?.default_timeout_secs;
-        timeout_secs_to_ms(secs)
-            .map_err(|e| Error::Config(format!("default_timeout_secs: {e}")))?;
-        secs
+fn effective_timeout_ms(cli: &Cli, cfg: &config::Config) -> shell_proxy::Result<Option<u64>> {
+    let Some(secs) = cli.timeout else {
+        return cfg.default_timeout_ms();
     };
     if secs == 0 {
         return Ok(None);
     }
-    let ms = timeout_secs_to_ms(secs).map_err(|e| Error::Config(format!("--timeout: {e}")))?;
-    Ok(Some(ms))
+    config::timeout_secs_to_ms(secs)
+        .map(Some)
+        .map_err(|e| Error::Config(format!("--timeout: {e}")))
 }
 
 async fn run_command(cli: Cli, stdin_script: Option<String>) -> ExitCode {
@@ -412,13 +456,23 @@ async fn run_doctor(cli: &Cli) -> ExitCode {
     } else {
         "config.toml"
     };
-    let Some((host, session)) = resolve_target(cli) else {
+    let cfg = match config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sp: {e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        },
+    };
+    let Some((host, session)) = resolve_target(cli, &cfg) else {
         return ExitCode::from(EXIT_INTERNAL);
     };
     println!("host: {host} (from {source})");
 
-    match client::ping().await {
-        Ok(pid) => println!("daemon: running (pid {pid})"),
+    match client::ping_info().await {
+        Ok(pong) => {
+            println!("daemon: running (pid {})", pong.pid);
+            print_daemon_version(pong.version.as_deref());
+        },
         Err(_) => println!("daemon: not running (starts on first use)"),
     }
 
