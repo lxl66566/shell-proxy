@@ -1,55 +1,93 @@
 //! Platform IPC endpoint: named pipe on Windows, unix socket elsewhere.
 
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use spdlog::prelude::*;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Pause between accept retries. Accept runs in the resident daemon, where a
-/// propagated failure would end the process and lose every host connection
-/// and session, so accept-stage errors are logged and retried instead.
-/// Endpoint-level failures were already surfaced by [`bind`].
+/// Pause between accept retries. Accept runs in the resident daemon, where
+/// transient connection errors must not end the process and lose every host
+/// connection and session; endpoint-level failures were already reported by
+/// [`bind`].
 const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
-/// Anything that can serve as an IPC stream.
-pub trait IpcIo: AsyncRead + AsyncWrite + Unpin + Send {}
+/// Attempts at creating a replacement pipe instance before giving up: a
+/// permanent failure must surface instead of spinning and flooding the log.
+#[cfg(windows)]
+const PIPE_CREATE_ATTEMPTS: u32 = 5;
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IpcIo for T {}
+/// Initial backoff between pipe instance creation attempts; doubles per try.
+#[cfg(windows)]
+const PIPE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
-/// A connected IPC stream, client or server side.
-pub struct IpcStream(Box<dyn IpcIo>);
+/// A connected IPC stream, client or server side. Both platform transports
+/// are static enum variants so every read and write is a direct call.
+pub enum IpcStream {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    Server(tokio::net::windows::named_pipe::NamedPipeServer),
+    #[cfg(windows)]
+    Client(tokio::net::windows::named_pipe::NamedPipeClient),
+}
 
 impl AsyncRead for IpcStream {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            Self::Server(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            Self::Client(s) => Pin::new(s).poll_read(cx, buf),
+        }
     }
 }
 
 impl AsyncWrite for IpcStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            Self::Server(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            Self::Client(s) => Pin::new(s).poll_write(cx, buf),
+        }
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            Self::Server(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            Self::Client(s) => Pin::new(s).poll_flush(cx),
+        }
     }
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            Self::Server(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            Self::Client(s) => Pin::new(s).poll_shutdown(cx),
+        }
     }
 }
 
@@ -254,26 +292,26 @@ fn create_pipe_instance(
 pub fn bind(path: &str) -> std::io::Result<IpcListener> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // The endpoint's parent (the app dir for default paths) must exist
-        // before bind; config::app_dir is a pure read.
-        if let Some(parent) = std::path::Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let listener = tokio::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(IpcListener::Unix {
-            listener,
-            path: path.to_owned(),
-        })
+        bind_unix(path)
     }
     #[cfg(windows)]
     {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_PIPE_BUSY: i32 = 231;
         let security = security::OwnerOnly::new()?;
-        let server = create_pipe_instance(path, &security, true)?;
+        let server = create_pipe_instance(path, &security, true).map_err(|e| {
+            if matches!(
+                e.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)
+            ) {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("another daemon is already listening on {path}"),
+                )
+            } else {
+                e
+            }
+        })?;
         Ok(IpcListener::NamedPipe {
             server,
             path: path.to_owned(),
@@ -282,19 +320,107 @@ pub fn bind(path: &str) -> std::io::Result<IpcListener> {
     }
 }
 
+/// Unix endpoint: probe an existing socket, remove it only when no daemon
+/// answers, then bind with owner-only permissions from the start.
+#[cfg(unix)]
+fn bind_unix(path: &str) -> std::io::Result<IpcListener> {
+    use std::{
+        os::unix::fs::{FileTypeExt, PermissionsExt},
+        path::Path,
+    };
+
+    let path_ref = Path::new(path);
+    // The endpoint's parent (the app dir for default paths) must exist
+    // before bind; config::app_dir is a pure read.
+    if let Some(parent) = path_ref.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(path_ref) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            // Only a refused connection proves the socket is stale; a daemon
+            // accepting the probe means the endpoint is live.
+            match std::os::unix::net::UnixStream::connect(path_ref) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("another daemon is already listening on {path}"),
+                    ));
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path_ref).map_err(|e| {
+                        std::io::Error::new(e.kind(), format!("remove stale socket {path}: {e}"))
+                    })?;
+                },
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("probe socket {path}: {e}"),
+                    ));
+                },
+            }
+        },
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{path} exists and is not a socket"),
+            ));
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e),
+    }
+
+    // Mask owner execute and all group/other bits during bind so the socket
+    // is created as 0600 instead of 0777 & ~umask before chmod could run.
+    let listener = {
+        let _umask = UmaskGuard::new(0o177);
+        tokio::net::UnixListener::bind(path)?
+    };
+    if let Err(e) = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600)) {
+        // Drop the listener before unlinking so no live endpoint loses its
+        // name, and leave no socket file behind for the next start to trip on.
+        drop(listener);
+        let _ = std::fs::remove_file(path_ref);
+        return Err(e);
+    }
+    Ok(IpcListener::Unix {
+        listener,
+        path: path.to_owned(),
+    })
+}
+
+/// Restores the process umask when dropped, including on early returns.
+#[cfg(unix)]
+struct UmaskGuard(libc::mode_t);
+
+#[cfg(unix)]
+impl UmaskGuard {
+    fn new(mask: libc::mode_t) -> Self {
+        // SAFETY: umask takes and returns plain integers and cannot fail.
+        Self(unsafe { libc::umask(mask) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the value returned by the earlier umask call.
+        unsafe { libc::umask(self.0) };
+    }
+}
+
 impl IpcListener {
     /// Accept the next connection.
     ///
-    /// Runs in the resident daemon: every accept-stage error (a client that
-    /// broke the pipe handshake, transient resource pressure) is treated as
-    /// transient, logged and retried; only [`bind`] reports endpoint-level
-    /// failures such as another daemon owning the pipe.
+    /// Runs in the resident daemon: transient accept errors (a client that
+    /// broke the pipe handshake, resource pressure) are logged and retried;
+    /// endpoint-level failures such as an uncreatable pipe instance surface
+    /// as errors.
     pub async fn accept(&mut self) -> std::io::Result<IpcStream> {
         match self {
             #[cfg(unix)]
             IpcListener::Unix { listener, path } => loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => return Ok(IpcStream(Box::new(stream))),
+                    Ok((stream, _)) => return Ok(IpcStream::Unix(stream)),
                     // The listener stays valid after a failed accept (aborted
                     // connection, transient resource pressure).
                     Err(e) => {
@@ -311,12 +437,10 @@ impl IpcListener {
             } => loop {
                 if let Err(e) = server.connect().await {
                     // The instance is in an unknown state after a failed
-                    // connect; replace it. The replacement is created before
-                    // the broken one is dropped, so the pipe name always has
-                    // at least one instance and never disappears.
+                    // connect; replace it before waiting for another client.
                     warn!("accept on {path}: {e}; replacing the pipe instance");
                     tokio::time::sleep(ACCEPT_RETRY_BACKOFF).await;
-                    *server = create_listen_instance(path, security).await;
+                    *server = create_listen_instance(path, security).await?;
                     continue;
                 }
                 // Hand the connected instance out; listen on a fresh one. The
@@ -325,31 +449,40 @@ impl IpcListener {
                 // the next instance before connect() instead would let a
                 // client land on the instance nobody waits for, stalling it
                 // until another client arrives.
-                let next = create_listen_instance(path, security).await;
+                let next = create_listen_instance(path, security).await?;
                 let connected = std::mem::replace(server, next);
-                return Ok(IpcStream(Box::new(connected)));
+                return Ok(IpcStream::Server(connected));
             },
         }
     }
 }
 
-/// Create a listening named pipe instance, retrying transient failures: this
-/// only runs inside the daemon accept loop, where returning an error would
-/// end the resident process.
+/// Create a listening named pipe instance, retrying transient failures with
+/// exponential backoff; a persistent failure is returned to the caller.
 #[cfg(windows)]
 async fn create_listen_instance(
     path: &str,
     security: &security::OwnerOnly,
-) -> tokio::net::windows::named_pipe::NamedPipeServer {
-    loop {
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut backoff = PIPE_RETRY_BACKOFF;
+    for attempt in 1..=PIPE_CREATE_ATTEMPTS {
         match create_pipe_instance(path, security, false) {
-            Ok(server) => return server,
+            Ok(server) => return Ok(server),
+            Err(e) if attempt == PIPE_CREATE_ATTEMPTS => {
+                error!("create pipe instance on {path} failed after {attempt} attempts: {e}");
+                return Err(e);
+            },
             Err(e) => {
-                warn!("create pipe instance on {path}: {e}; retrying");
-                tokio::time::sleep(ACCEPT_RETRY_BACKOFF).await;
+                warn!(
+                    "create pipe instance on {path}: {e}; retrying in {}ms",
+                    backoff.as_millis()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(ACCEPT_RETRY_BACKOFF);
             },
         }
     }
+    unreachable!("loop returns on success or the final attempt")
 }
 
 impl IpcStream {
@@ -357,9 +490,9 @@ impl IpcStream {
     pub async fn connect(path: &str) -> std::io::Result<IpcStream> {
         #[cfg(unix)]
         {
-            Ok(IpcStream(Box::new(
+            Ok(IpcStream::Unix(
                 tokio::net::UnixStream::connect(path).await?,
-            )))
+            ))
         }
         #[cfg(windows)]
         {
@@ -367,7 +500,7 @@ impl IpcStream {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
                 match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
-                    Ok(s) => return Ok(IpcStream(Box::new(s))),
+                    Ok(s) => return Ok(IpcStream::Client(s)),
                     // All instances busy: another client is mid-handshake.
                     Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                         if std::time::Instant::now() >= deadline {
@@ -382,24 +515,85 @@ impl IpcStream {
     }
 }
 
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    fn sock_path(dir: &tempfile::TempDir) -> String {
+        dir.path()
+            .join("daemon.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A stale socket (no listener) is replaced; a live daemon answering the
+    /// probe makes bind fail with a clear error without unlinking its socket.
+    #[tokio::test]
+    async fn bind_replaces_stale_socket_and_rejects_live_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock_path(&dir);
+        {
+            // Bind once and drop the listener: the socket file stays behind.
+            let _stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        }
+        let mut listener = bind(&path).expect("bind must replace a stale socket");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let err = bind(&path).err().expect("second bind must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains("already listening"));
+
+        // The live listener keeps working; the probe connection is queued
+        // first and simply closes.
+        let probe = listener.accept().await.unwrap();
+        drop(probe);
+        let mut client = IpcStream::connect(&path).await.unwrap();
+        let mut server = listener.accept().await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"x");
+    }
+
+    #[test]
+    fn bind_rejects_non_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock_path(&dir);
+        std::fs::write(&path, "not a socket").unwrap();
+        let err = bind(&path).err().expect("bind must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        // The unrelated file is left untouched.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    /// Accept hands the connected instance to the caller and keeps serving
-    /// later clients from a fresh instance.
-    #[tokio::test]
-    async fn accept_rotates_pipe_instances() {
-        let path = format!(
-            r"\\.\pipe\sp-transport-test-{}-{}",
+    fn unique_pipe(tag: &str) -> String {
+        format!(
+            r"\\.\pipe\sp-transport-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock after epoch")
                 .as_nanos()
-        );
+        )
+    }
+
+    /// Accept hands the connected instance to the caller and keeps serving
+    /// later clients from a fresh instance.
+    #[tokio::test]
+    async fn accept_rotates_pipe_instances() {
+        let path = unique_pipe("accept");
         let mut listener = bind(&path).expect("bind");
 
         for round in 0..2 {
@@ -411,5 +605,15 @@ mod tests {
             server.read_exact(&mut buf).await.expect("server read");
             assert_eq!(buf, payload);
         }
+    }
+
+    /// A second daemon on the same pipe name gets a clear AddrInUse error.
+    #[tokio::test]
+    async fn bind_rejects_live_pipe() {
+        let path = unique_pipe("live");
+        let _listener = bind(&path).expect("bind");
+        let err = bind(&path).err().expect("second bind must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains("already listening"));
     }
 }
