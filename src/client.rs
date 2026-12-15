@@ -2,7 +2,6 @@
 //! command and pump stdin/stdout/stderr/signals.
 
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
@@ -18,8 +17,8 @@ use crate::{
     config,
     error::{Error, Result},
     proto::{
-        EventDecoder, EventFrame, ExecFrame, ExecRequest, ExitReport, Signal, read_event_frame,
-        write_exec_frame,
+        Bytes, EventDecoder, EventFrame, ExecFrame, ExecRequest, ExitReport, Signal,
+        read_event_frame, write_exec_frame,
     },
     transport::IpcStream,
 };
@@ -202,24 +201,50 @@ impl From<ExitReport> for RunReport {
     }
 }
 
-/// Pending bytes of one unbuffered stream write. `write` is cancel-safe when
-/// used directly as a `select!` branch, so the loop applies each `Ok(n)`
-/// progress step itself; no byte is ever written twice or left half-sent.
+/// Remaining bytes of one output frame handed to a local stream. `Bytes`
+/// clones are refcount bumps, so the decoder payload is not copied again and
+/// `slice` drops the written prefix without moving the tail.
 #[derive(Default)]
-struct WriteBuffer {
+struct SinkBuffer {
+    data: Bytes,
+}
+
+impl SinkBuffer {
+    fn start(&mut self, bytes: Bytes) {
+        debug_assert!(self.is_empty());
+        self.data = bytes;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.data.len());
+        self.data = self.data.slice(n..);
+    }
+
+    fn reset(&mut self) {
+        self.data = Bytes::new();
+    }
+}
+
+/// Frames queued towards the daemon. `off` marks the already-written prefix,
+/// so a partially written frame is never re-encoded; `write` is cancel-safe
+/// when used as a `select!` branch and the loop applies each `Ok(n)` step.
+#[derive(Default)]
+struct Outbox {
     buf: Vec<u8>,
     off: usize,
 }
 
-impl WriteBuffer {
+impl Outbox {
     fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
-    }
-
-    fn start(&mut self, bytes: Vec<u8>) {
-        debug_assert!(self.is_empty());
-        self.buf = bytes;
-        self.off = 0;
     }
 
     fn is_empty(&self) -> bool {
@@ -237,7 +262,7 @@ impl WriteBuffer {
             self.buf.clear();
             self.off = 0;
         } else if self.off >= 64 * 1024 {
-            // Drop the consumed prefix so a stalled stream does not retain
+            // Drop the consumed prefix so a stalled daemon does not retain
             // the already-written bytes.
             self.buf.drain(..self.off);
             self.off = 0;
@@ -253,7 +278,7 @@ impl WriteBuffer {
 /// Progress state of one local output stream (stdout or stderr).
 #[derive(Default)]
 struct SinkState {
-    buf: WriteBuffer,
+    buf: SinkBuffer,
     /// The stream must be flushed before the next frame is handed to it.
     flush_pending: bool,
     /// A BrokenPipe was observed; further output is discarded.
@@ -292,17 +317,14 @@ async fn step_sink(
     }
 }
 
-fn append_exec_frame<E: serde::Serialize>(
-    out: &mut WriteBuffer,
-    frame: &ExecFrame<E>,
-) -> Result<()> {
+fn append_exec_frame<E: serde::Serialize>(out: &mut Outbox, frame: &ExecFrame<E>) -> Result<()> {
     out.push(&sp_proto::encode_exec_frame(frame)?);
     Ok(())
 }
 
 /// Close the remote stdin lane: pending bytes stay ordered and a single
 /// `StdinEof` frame is appended behind them.
-fn queue_stdin_eof(out: &mut WriteBuffer, stdin_open: &mut bool) -> Result<()> {
+fn queue_stdin_eof(out: &mut Outbox, stdin_open: &mut bool) -> Result<()> {
     if *stdin_open {
         *stdin_open = false;
         append_exec_frame(out, &ExecFrame::<ExecRequest>::StdinEof)?;
@@ -357,10 +379,12 @@ pub async fn run(
     // huge (clippy::large_futures).
     let mut read_buf = vec![0u8; 64 * 1024];
     let mut stdin_buf = vec![0u8; 64 * 1024];
-    let mut decoder = EventDecoder::new();
-    let mut pending: VecDeque<EventFrame> = VecDeque::new();
+    let mut event_decoder = EventDecoder::new();
+    // Decoded frames awaiting dispatch; `head` is the first unconsumed one.
+    let mut decoded: Vec<EventFrame> = Vec::new();
+    let mut head = 0usize;
 
-    let mut to_daemon = WriteBuffer::default();
+    let mut to_daemon = Outbox::default();
     let mut stdin_open = true;
     let mut out_sink = SinkState::default();
     let mut err_sink = SinkState::default();
@@ -374,46 +398,51 @@ pub async fn run(
     let outcome: Result<RunReport> = loop {
         // Dispatch decoded frames in arrival order. A data frame waits until
         // its sink is idle, which keeps backpressure end to end.
-        while let Some(frame) = pending.front() {
-            match frame {
-                EventFrame::Pong(_) => {
-                    pending.pop_front();
-                },
+        while head < decoded.len() {
+            match &decoded[head] {
+                EventFrame::Pong(_) => head += 1,
                 EventFrame::Exit(_) => {
-                    let Some(EventFrame::Exit(rep)) = pending.pop_front() else {
-                        unreachable!("front matches Exit")
+                    let EventFrame::Exit(rep) = &decoded[head] else {
+                        unreachable!("index matches Exit")
                     };
-                    report = Some(rep);
-                    pending.clear();
+                    report = Some(rep.clone());
+                    decoded.clear();
+                    head = 0;
                     break;
                 },
                 EventFrame::Stdout(_) => {
                     if out_sink.broken {
-                        pending.pop_front();
+                        head += 1;
                         continue;
                     }
                     if !out_sink.idle() {
                         break;
                     }
-                    let Some(EventFrame::Stdout(data)) = pending.pop_front() else {
-                        unreachable!("front matches Stdout")
+                    let EventFrame::Stdout(data) = &decoded[head] else {
+                        unreachable!("index matches Stdout")
                     };
-                    out_sink.buf.start(data);
+                    out_sink.buf.start(data.clone());
+                    head += 1;
                 },
                 EventFrame::Stderr(_) => {
                     if err_sink.broken {
-                        pending.pop_front();
+                        head += 1;
                         continue;
                     }
                     if !err_sink.idle() {
                         break;
                     }
-                    let Some(EventFrame::Stderr(data)) = pending.pop_front() else {
-                        unreachable!("front matches Stderr")
+                    let EventFrame::Stderr(data) = &decoded[head] else {
+                        unreachable!("index matches Stderr")
                     };
-                    err_sink.buf.start(data);
+                    err_sink.buf.start(data.clone());
+                    head += 1;
                 },
             }
+        }
+        if head == decoded.len() {
+            decoded.clear();
+            head = 0;
         }
         if report.is_some() && out_sink.idle() && err_sink.idle() {
             let rep = report.take().expect("checked above");
@@ -461,7 +490,7 @@ pub async fn run(
                 }
             }
             n = reader.read(&mut read_buf),
-                if pending.is_empty()
+                if head == decoded.len()
                     && out_sink.idle()
                     && err_sink.idle()
                     && report.is_none() =>
@@ -473,9 +502,9 @@ pub async fn run(
                         }));
                     }
                     Ok(n) => {
-                        match decoder.push(&read_buf[..n]) {
-                            Ok(frames) => pending.extend(frames),
-                            Err(e) => break Err(e.into()),
+                        let chunk = Bytes::copy_from_slice(&read_buf[..n]);
+                        if let Err(e) = event_decoder.push(chunk, &mut decoded) {
+                            break Err(e.into());
                         }
                     }
                     Err(e) => break Err(Error::Io(e)),
@@ -757,9 +786,10 @@ pub fn download_request(
 #[cfg(test)]
 mod tests {
     use super::{
-        WriteBuffer, append_capped, finish_report, is_bare_word, quote_remote_path, shell_quote,
+        Outbox, SinkBuffer, append_capped, finish_report, is_bare_word, quote_remote_path,
+        shell_quote,
     };
-    use crate::proto::ExitReport;
+    use crate::proto::{Bytes, ExitReport};
 
     #[test]
     fn append_capped_keeps_prefix_and_counts_the_rest() {
@@ -821,8 +851,8 @@ mod tests {
     }
 
     #[test]
-    fn write_buffer_tracks_partial_writes_and_keeps_appended_frames() {
-        let mut buf = WriteBuffer::default();
+    fn outbox_tracks_partial_writes_and_keeps_appended_frames() {
+        let mut buf = Outbox::default();
         buf.push(b"first");
         buf.advance(2);
         assert_eq!(buf.pending(), b"rst");
@@ -833,10 +863,19 @@ mod tests {
         buf.advance(9);
         assert!(buf.is_empty());
         assert_eq!(buf.pending(), b"");
-        buf.start(b"frame".to_vec());
+    }
+
+    #[test]
+    fn sink_buffer_drops_the_written_prefix_without_copying_the_payload() {
+        let mut buf = SinkBuffer::default();
+        buf.start(Bytes::from_static(b"frame"));
         assert_eq!(buf.pending(), b"frame");
-        buf.advance(5);
+        buf.advance(2);
+        assert_eq!(buf.pending(), b"ame");
+        assert!(!buf.is_empty());
+        buf.advance(3);
         assert!(buf.is_empty());
+        assert_eq!(buf.pending(), b"");
     }
 
     #[test]

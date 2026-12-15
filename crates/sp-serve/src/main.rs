@@ -14,10 +14,13 @@ mod serve;
 #[cfg(any(unix, test))]
 mod wrapper;
 
+use std::ffi::OsStr;
+
 fn main() {
     // Exact `sp-serve <version>` format, no prefix or suffix: the daemon
     // matches it to detect stale binaries deployed via SP_SERVE_* overrides.
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    // `args_os` avoids panicking on a non-UTF-8 argv.
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--version")) {
         println!("sp-serve {}", env!("CARGO_PKG_VERSION"));
         return;
     }

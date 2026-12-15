@@ -5,13 +5,13 @@
 //!
 //! | fd | target | source |
 //! |----|--------|--------|
-//! | 0  | user stdin forwarding | pipe from serve |
-//! | 1  | user stdout | pipe to serve |
+//! | 0  | user stdin forwarding | pipe from serve, passed via `Stdio` |
+//! | 1  | user stdout | pipe to serve, passed via `Stdio` |
 //! | 2  | /dev/null until the rcfile restores it | real stderr pipe, inherited |
-//! | 3  | stderr restore (`exec 2>&3`) | pipe to serve |
+//! | 3  | stderr restore (`exec 2>&3 3>&-`) | pipe to serve |
 //! | 7  | rcfile memfd (`--rcfile /dev/fd/7`) | serve |
-//! | 8  | command text memfd (`eval "$(cat /dev/fd/8)"`) | serve |
-//! | 9  | shell state restore memfd (`eval "$(cat /dev/fd/9)"`) | serve |
+//! | 8  | command text memfd (read with `read -d '' < /dev/fd/8`) | serve |
+//! | 9  | shell state restore memfd (`eval "$(</dev/fd/9)"`) | serve |
 //! | 10 | cwd report (`printf %s "$PWD" >&10`) | pipe to serve |
 //! | 11 | shell state dump (`{ declare -p; ... } >&11`) | pipe to serve |
 //!
@@ -69,8 +69,6 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
     let (cwd_w, cwd_r) = pipe::pipe()?;
     let (state_w, state_r) = pipe::pipe()?;
 
-    let in_fd = stdin_r.as_raw_fd();
-    let out_fd = stdout_w.as_raw_fd();
     let err_fd = stderr_w.as_raw_fd();
     let pwd_fd = cwd_w.as_raw_fd();
     let dump_fd = state_w.as_raw_fd();
@@ -101,11 +99,12 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
     if let Some(cwd) = &req.cwd {
         cmd.env("SP_CWD", cwd);
     }
-    // Placeholders; pre_exec replaces stdin/stdout below. stderr starts as
-    // /dev/null so interactive bash's non-tty job-control warnings are
+    // stdin/stdout are handed directly to the child in blocking mode, so no
+    // /dev/null open or pre_exec relocation is needed for them. stderr starts
+    // as /dev/null so interactive bash's non-tty job-control warnings are
     // swallowed; the rcfile restores it from fd 3.
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
+    cmd.stdin(Stdio::from(stdin_r.into_blocking_fd()?))
+        .stdout(Stdio::from(stdout_w.into_blocking_fd()?))
         .stderr(Stdio::null());
 
     // SAFETY: setsid/dup2/fcntl/close are async-signal-safe and no allocation
@@ -115,33 +114,35 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
     // naive dup2 order could clobber it before its own move: every source is
     // therefore parked on a scratch descriptor above every target (`F_DUPFD`)
     // first, and the relocation reads only parked copies. O_NONBLOCK must be
-    // cleared on the child's pipe ends: tokio pipes are nonblocking, the flag
-    // lives on the shared open file description, and a blocking program (e.g.
-    // `seq`) dies with EAGAIN once the pipe fills. The parent's ends are
+    // cleared on the relocated pipe ends: tokio pipes are nonblocking, the
+    // flag lives on the shared open file description, and a blocking program
+    // (e.g. `seq`) dies with EAGAIN once the pipe fills. The parent's ends are
     // separate descriptions and stay nonblocking for tokio.
     unsafe {
         cmd.pre_exec(move || {
+            // One table for every relocation: source, target. The const
+            // length ties `parked` to the table so a missing entry fails to
+            // compile instead of indexing out of bounds after fork.
+            const N: usize = 6;
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::dup2(in_fd, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::dup2(out_fd, 1) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let sources = [err_fd, rc_fd, cmd_fd, restore_fd, pwd_fd, dump_fd];
-            let targets = [FD_STDERR, FD_RCFILE, FD_CMD, FD_RESTORE, FD_CWD, FD_DUMP];
-            // One scratch slot per source; the length must be a literal
-            // because array lengths are const expressions.
-            let mut parked = [0; 6];
-            for (i, src) in sources.iter().enumerate() {
+            let table: [(i32, i32); N] = [
+                (err_fd, FD_STDERR),
+                (rc_fd, FD_RCFILE),
+                (cmd_fd, FD_CMD),
+                (restore_fd, FD_RESTORE),
+                (pwd_fd, FD_CWD),
+                (dump_fd, FD_DUMP),
+            ];
+            let mut parked = [0; N];
+            for (i, (src, _)) in table.iter().enumerate() {
                 parked[i] = libc::fcntl(*src, libc::F_DUPFD, SCRATCH_FLOOR);
                 if parked[i] < 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
-            for (i, dst) in targets.iter().enumerate() {
+            for (i, (_, dst)) in table.iter().enumerate() {
                 if libc::dup2(parked[i], *dst) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -149,7 +150,7 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
             for fd in parked {
                 let _ = libc::close(fd);
             }
-            for fd in [0, 1, FD_STDERR, FD_CWD, FD_DUMP] {
+            for fd in [FD_STDERR, FD_CWD, FD_DUMP] {
                 let flags = libc::fcntl(fd, libc::F_GETFL);
                 if flags < 0 {
                     return Err(io::Error::last_os_error());
@@ -161,8 +162,8 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
             // Belt and braces: dup2 already cleared CLOEXEC on the targets;
             // the explicit sweep also covers a target that ever equals its
             // source (dup2 is then a no-op leaving the flag set).
-            for fd in [FD_RCFILE, FD_CMD, FD_RESTORE, FD_STDERR, FD_CWD, FD_DUMP] {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            for (_, dst) in table {
+                if libc::fcntl(dst, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
@@ -173,8 +174,9 @@ pub fn spawn(req: &ServeExec, state: Option<&str>) -> io::Result<Spawned> {
     let child = cmd.spawn()?;
 
     // Parent closes the child's ends; the child keeps its relocated copies.
-    drop(stdin_r);
-    drop(stdout_w);
+    // `cmd` owns the stdin/stdout pipe ends handed to `Stdio`; dropping it
+    // closes the parent's copies.
+    drop(cmd);
     drop(stderr_w);
     drop(cwd_w);
     drop(state_w);

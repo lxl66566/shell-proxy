@@ -11,16 +11,16 @@
 //! requests that sshd delivers to this process's group (see [`Signals`]).
 
 use std::{
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-    time::Duration,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use sp_proto::{
-    EventFrame, ExecFrame, ExitReport, INTERNAL_ERROR_CODE, ServeExec, SessionId, Signal,
-    TIMEOUT_EXIT_CODE, truncate_utf8,
+    Bytes, BytesMut, EventFrame, ExecFrame, ExitReport, INTERNAL_ERROR_CODE, ServeExec, SessionId,
+    Signal, TIMEOUT_EXIT_CODE, abbreviate,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -34,11 +34,12 @@ use crate::child::{self, Spawned};
 const EXEC_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the drain phase may make no output progress before the pumps
-/// are aborted. Progress is measured at the writer: every frame pushed out
-/// resets the deadline, so a slow but consuming chain (full SSH window,
-/// slow client pipe) is never cut; only output stalled for the whole grace
-/// (a job surviving the command (`nohup ... &`) holding the pipes with
-/// nothing to send) is dropped.
+/// are aborted. Progress is measured at the writer per accepted write chunk:
+/// every `write` that accepts bytes resets the deadline, so a slow but
+/// consuming chain (full SSH window, slow client pipe) is never cut; only
+/// output that stays stalled for the whole grace - a job surviving the
+/// command (`nohup ... &`) holding the pipes with nothing to send, or a
+/// consumer accepting nothing - is dropped.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Grace between the timeout TERM and the escalating KILL, so remote cleanup
@@ -47,6 +48,18 @@ const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// Cap for the cwd report; anything beyond a path is garbage.
 const CWD_CAP: usize = 8 * 1024;
+/// Read/write buffer size for the stdin reader and the output pumps.
+const IO_CHUNK: usize = 64 * 1024;
+/// Frames are batched into one stdout write up to this many bytes.
+const WRITE_BATCH_CAP: usize = 256 * 1024;
+/// Channel capacities: enough to absorb scheduling jitter without buffering
+/// megabytes per execution in user space (the pipe and SSH window buffer too).
+const OUT_CHANNEL_CAP: usize = 16;
+const STDIN_CHANNEL_CAP: usize = 16;
+/// Longest logged command/cwd field, in UTF-8 bytes.
+const LOG_FIELD_MAX: usize = 300;
+/// Temp state files older than this are leftovers of killed writers.
+const STALE_TMP_AGE: Duration = Duration::from_secs(600);
 /// Cap for the shell state dump; a user command can build huge variables, and
 /// an unbounded dump would balloon the Exit frame and the state file. Overflow
 /// yields no dump (logged), which keeps the previous state file, and the pipe
@@ -78,7 +91,9 @@ async fn inner() -> Result<()> {
     // degradation: a serve that cannot be signaled cannot be interrupted or
     // timed out safely.
     let signals = Signals::install().context("install signal handlers")?;
-    let mut stdin = tokio::io::stdin();
+    // Buffered: every unbuffered tokio stdin read is a blocking-pool round
+    // trip, and the header/payload split would pay two per frame.
+    let mut stdin = tokio::io::BufReader::with_capacity(IO_CHUNK, tokio::io::stdin());
     let req = match tokio::time::timeout(
         EXEC_WAIT,
         sp_proto::read_exec_frame::<_, ServeExec>(&mut stdin),
@@ -93,8 +108,8 @@ async fn inner() -> Result<()> {
     };
     log(&format!(
         "exec cmd={:?} cwd={:?} session={:?}",
-        abbrev(&req.command),
-        req.cwd,
+        abbreviate(&req.command, LOG_FIELD_MAX),
+        req.cwd.as_deref().map(|cwd| abbreviate(cwd, LOG_FIELD_MAX)),
         req.session
     ));
 
@@ -102,21 +117,24 @@ async fn inner() -> Result<()> {
     // name, but the name becomes a state file path component below and enters
     // this process's logs, so never take it on faith. A failure is reported
     // like a spawn failure below.
-    if let Err(e) = SessionId::parse(&req.session) {
-        let report = ExitReport {
-            code: INTERNAL_ERROR_CODE,
-            cwd: None,
-            error: Some(format!("invalid session name: {e}")),
-            timed_out: false,
-        };
-        write_exit(&report).await?;
-        return Ok(());
-    }
+    let session = match SessionId::parse(&req.session) {
+        Ok(session) => session,
+        Err(e) => {
+            let report = ExitReport {
+                code: INTERNAL_ERROR_CODE,
+                cwd: None,
+                error: Some(format!("invalid session name: {e}")),
+                timed_out: false,
+            };
+            write_exit(&report).await?;
+            return Ok(());
+        },
+    };
 
     // Failures around the spawn (missing bash, fd exhaustion, no $HOME for
     // the state file) are reported as a regular Exit frame so the client sees
     // a clean error instead of a dropped channel.
-    let prev_state = match load_state(&req.session) {
+    let prev_state = match load_state(&session) {
         Ok(s) => s,
         Err(e) => {
             let report = ExitReport {
@@ -143,14 +161,24 @@ async fn inner() -> Result<()> {
         },
     };
 
-    execute(&req, spawned, stdin, signals).await
+    execute(
+        &req,
+        &session,
+        prev_state.as_deref(),
+        spawned,
+        stdin,
+        signals,
+    )
+    .await
 }
 
 /// Run the protocol loop until the child exits, then send the Exit frame.
 async fn execute(
     req: &ServeExec,
+    session: &SessionId,
+    prev_state: Option<&str>,
     spawned: Spawned,
-    stdin: tokio::io::Stdin,
+    stdin: tokio::io::BufReader<tokio::io::Stdin>,
     signals: Signals,
 ) -> Result<()> {
     let Spawned {
@@ -167,21 +195,49 @@ async fn execute(
         .try_into()
         .context("pid does not fit i32")?;
 
-    // Single stdout writer keeps frames ordered. It also emits a progress
-    // tick per written frame, which backs the no-progress deadline of the
+    // Single stdout writer keeps frames ordered. It batches queued frames
+    // into one reusable scratch buffer and writes accepted chunks, ticking
+    // progress per accepted chunk: this backs the no-progress deadline of the
     // drain phase (see [`drain_pumps`]).
-    let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(OUT_CHANNEL_CAP);
     let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(0u64);
     let (dead_tx, dead_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
-        while let Some(f) = out_rx.recv().await {
-            if sp_proto::write_event_frame(&mut out, &f).await.is_err()
-                || out.flush().await.is_err()
-            {
+        let mut batch = Vec::with_capacity(WRITE_BATCH_CAP);
+        'writer: loop {
+            let Some(mut frame) = out_rx.recv().await else {
+                break;
+            };
+            batch.clear();
+            loop {
+                if sp_proto::encode_event_frame_into(&mut batch, &frame).is_err() {
+                    // Payload above MAX_PAYLOAD: the frame stream is unusable.
+                    break 'writer;
+                }
+                if batch.len() >= WRITE_BATCH_CAP {
+                    break;
+                }
+                match out_rx.try_recv() {
+                    Ok(next) => frame = next,
+                    Err(_) => break,
+                }
+            }
+            // Write in accepted chunks so a slow consumer keeps the drain
+            // deadline reset per chunk instead of once per batch.
+            let mut written = 0;
+            while written < batch.len() {
+                match out.write(&batch[written..]).await {
+                    Ok(0) | Err(_) => break 'writer,
+                    Ok(n) => {
+                        written += n;
+                        progress_tx.send_modify(|ticks| *ticks += 1);
+                    },
+                }
+            }
+            if out.flush().await.is_err() {
                 break;
             }
-            progress_tx.send_modify(|n| *n += 1);
         }
         // Daemon gone: output can no longer be delivered.
         let _ = dead_tx.send(());
@@ -196,7 +252,7 @@ async fn execute(
     // awaiting its writes (backpressure without drops or busy-waiting). The
     // channel closing (Eof, or a broken child pipe) drops the write end,
     // which is what sends EOF to the child.
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinMsg>(256);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinMsg>(STDIN_CHANNEL_CAP);
     tokio::spawn(async move {
         let mut w = child_stdin;
         while let Some(m) = stdin_rx.recv().await {
@@ -303,7 +359,6 @@ async fn execute(
     let mut dead_rx = std::pin::pin!(dead_rx);
     let mut wait = std::pin::pin!(child.wait());
     let mut timed_out = false;
-    let mut ctrl_open = true;
     // A writer that dies without observing a send failure (panic, abort)
     // leaves the oneshot permanently Ready(Err); the flag keeps the select
     // from spinning on it for the rest of the run.
@@ -311,7 +366,10 @@ async fn execute(
 
     let status = loop {
         let sel = tokio::select! {
-            c = ctrl_rx.recv(), if ctrl_open => Sel::Ctrl(c),
+            // The signal task holds a ctrl sender until execute returns, so
+            // recv() never yields None; matching Some keeps the loop free of
+            // a dead branch.
+            Some(c) = ctrl_rx.recv() => Sel::Ctrl(c),
             s = &mut wait => Sel::Exit(s),
             // Pending forever when no deadline is armed, so no placeholder
             // "far" instant is needed.
@@ -324,26 +382,21 @@ async fn execute(
             d = &mut dead_rx, if !dead_done => Sel::Dead(d.is_ok()),
         };
         match sel {
-            Sel::Ctrl(Some(Ctrl::Signal(s))) => {
+            Sel::Ctrl(Ctrl::Signal(s)) => {
                 log(&format!("forwarding {} to pgid {pgid}", s.as_str()));
                 kill_group(pgid, s);
             },
             // Transport gone: the daemon will not send anything anymore. Kill
             // the group like the writer-failure path does - the child runs in
             // its own session and would otherwise survive as an orphan.
-            Sel::Ctrl(Some(Ctrl::Closed)) => {
+            Sel::Ctrl(Ctrl::Closed) => {
                 kill_group_raw(pgid, libc::SIGKILL);
                 bail!("transport closed while the command was running");
             },
-            Sel::Ctrl(Some(Ctrl::Bad(e))) => {
+            Sel::Ctrl(Ctrl::Bad(e)) => {
                 kill_group_raw(pgid, libc::SIGKILL);
                 bail!("bad frame: {e}");
             },
-            // Router done (its terminal message was delivered above, or the
-            // stdin pump is gone). The signal task holds its ctrl sender until
-            // execute returns, so None cannot actually fire while the loop
-            // runs; the child exit decides the rest either way.
-            Sel::Ctrl(None) => ctrl_open = false,
             Sel::Exit(s) => break s.context("wait on child")?,
             Sel::Timeout => {
                 timed_out = true;
@@ -436,9 +489,16 @@ async fn execute(
     // A dump replaces the state file; a `None` dump (nothing reported, the
     // collect task failed, or the reasons read_pipe logs itself) keeps the
     // previous file - the same "keep previous state" semantics the daemon-side
-    // bucket had. The file is the next command's restore source (load_state).
+    // bucket had. An unchanged dump skips the rewrite entirely. The file is
+    // the next command's restore source (load_state).
     match &new_state {
-        Some(s) => save_state(&req.session, s),
+        Some(s) if prev_state == Some(s.as_str()) => {
+            log(&format!(
+                "state unchanged ({} bytes), not rewritten",
+                s.len()
+            ));
+        },
+        Some(s) => save_state(session, s),
         None => log("no state dump; keeping the previous state"),
     }
 
@@ -463,7 +523,7 @@ async fn execute(
 }
 
 enum Sel {
-    Ctrl(Option<Ctrl>),
+    Ctrl(Ctrl),
     Exit(std::io::Result<std::process::ExitStatus>),
     Timeout,
     Dead(bool),
@@ -528,10 +588,12 @@ impl Signals {
 /// the read: the terminator, not EOF, is the completion signal. EOF without a
 /// terminator (the wrapper `exec`ed away or was killed) still yields whatever
 /// bytes arrived. `None` means "nothing to update": empty report, invalid
-/// UTF-8, or `cap` exceeded (garbage guard; overflow is logged, the caller
-/// keeps the previous value). On overflow the pipe is still drained to EOF so
-/// a mid-write wrapper never sees EPIPE - the child must keep its real exit
-/// code.
+/// UTF-8, a read error, or `cap` exceeded (garbage guard; overflow is logged,
+/// the caller keeps the previous value). Overflow still drains and scans for
+/// the terminator, so neither a mid-write wrapper sees EPIPE nor a background
+/// job holding the pipe stalls the drain; the child keeps its real exit code.
+/// A partial report is discarded, never persisted: a truncated cwd or state
+/// dump (bash source) would corrupt the session.
 async fn read_pipe(
     mut r: tokio::net::unix::pipe::Receiver,
     cap: usize,
@@ -541,24 +603,31 @@ async fn read_pipe(
     let mut overflow = false;
     let mut chunk = [0u8; 4096];
     loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if !overflow {
-                    if let Some(pos) = chunk[..n].iter().position(|&b| b == 0) {
-                        buf.extend_from_slice(&chunk[..pos]);
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > cap {
-                        overflow = true;
-                        log(&format!(
-                            "{what} exceeded {cap} bytes, keeping previous value"
-                        ));
-                    }
-                }
-                // Overflow: keep draining silently so the writer stays alive.
+        let n = match r.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                log(&format!("{what} read failed: {e}; keeping previous value"));
+                return None;
             },
+        };
+        let (data, terminated) = match chunk[..n].iter().position(|&b| b == 0) {
+            Some(pos) => (&chunk[..pos], true),
+            None => (&chunk[..n], false),
+        };
+        if !overflow {
+            buf.extend_from_slice(data);
+            if buf.len() > cap {
+                overflow = true;
+                log(&format!(
+                    "{what} exceeded {cap} bytes, keeping previous value"
+                ));
+            }
+        }
+        // On overflow the pipe is still drained and scanned for the
+        // terminator so a writer holding it open cannot stall the drain.
+        if terminated {
+            break;
         }
     }
     if overflow {
@@ -569,7 +638,8 @@ async fn read_pipe(
     }
     match String::from_utf8(buf) {
         Ok(s) if !s.is_empty() => Some(s),
-        _ => {
+        Ok(_) => None,
+        Err(_) => {
             log(&format!(
                 "{what} is not valid UTF-8, keeping previous value"
             ));
@@ -579,21 +649,27 @@ async fn read_pipe(
 }
 
 /// Forward one child pipe to frame output until EOF.
+///
+/// Reads fill a [`BytesMut`] directly and the filled prefix is frozen, so the
+/// frame payload shares that allocation instead of being copied through a
+/// `Vec`.
 fn pump<R>(
     mut r: R,
-    mk: fn(Vec<u8>) -> EventFrame,
+    mk: fn(Bytes) -> EventFrame,
     tx: mpsc::Sender<EventFrame>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = BytesMut::with_capacity(IO_CHUNK);
         loop {
-            match r.read(&mut buf).await {
+            buf.reserve(IO_CHUNK);
+            match r.read_buf(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send(mk(buf[..n].to_vec())).await.is_err() {
+                    let chunk = buf.split_to(n).freeze();
+                    if tx.send(mk(chunk)).await.is_err() {
                         break;
                     }
                 },
@@ -604,12 +680,13 @@ where
 
 /// Wait for both output pumps to finish under a no-progress deadline.
 ///
-/// Returns `true` when both finished. Every frame the writer flushes resets
-/// the [`DRAIN_GRACE`] deadline, so a slow but consuming chain never runs it
-/// out; only output that stays stalled for the whole grace - an orphan job
-/// holding the pipes open with nothing to send - is treated as undrainable.
-/// Losing the writer (its progress sender dropped) also returns `false`:
-/// nothing can consume the pumps anymore.
+/// Returns `true` when both finished. Every chunk accepted by the writer's
+/// `write` resets the [`DRAIN_GRACE`] deadline, so a slow but consuming chain
+/// never runs it out; only output that stays stalled for the whole grace - an
+/// orphan job holding the pipes open with nothing to send, or a consumer
+/// accepting nothing - is treated as undrainable. Losing the writer (its
+/// progress sender dropped) also returns `false`: nothing can consume the
+/// pumps anymore.
 async fn drain_pumps(
     out_pump: &mut tokio::task::JoinHandle<()>,
     err_pump: &mut tokio::task::JoinHandle<()>,
@@ -654,9 +731,9 @@ const STATE_DIR: &str = ".local/share/shell-proxy/sessions";
 
 /// Directory of the session state files and the state file of `session`;
 /// `None` when `$HOME` is unset.
-fn state_paths(session: &str) -> Option<(PathBuf, PathBuf)> {
+fn state_paths(session: &SessionId) -> Option<(PathBuf, PathBuf)> {
     let home = std::env::var_os("HOME")?;
-    let dir = std::path::Path::new(&home).join(STATE_DIR);
+    let dir = Path::new(&home).join(STATE_DIR);
     Some((dir.clone(), dir.join(format!("{session}.state"))))
 }
 
@@ -667,12 +744,12 @@ fn state_paths(session: &str) -> Option<(PathBuf, PathBuf)> {
 /// best-effort and must never fail the command itself. `Err` is reserved for
 /// a missing `$HOME`, where no state location exists at all - reported to the
 /// daemon like a spawn failure instead of silently dropping persistence.
-fn load_state(session: &str) -> Result<Option<String>> {
+fn load_state(session: &SessionId) -> Result<Option<String>> {
     let Some((_, path)) = state_paths(session) else {
         bail!("$HOME is not set, cannot locate the session state file");
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             log(&format!(
@@ -682,6 +759,17 @@ fn load_state(session: &str) -> Result<Option<String>> {
             return Ok(None);
         },
     };
+    // Bound the read before allocating: a corrupted or oversized file must
+    // not be pulled into memory before the size check.
+    let mut bytes = Vec::new();
+    let mut limited = file.take(STATE_CAP as u64 + 1);
+    if let Err(e) = limited.read_to_end(&mut bytes) {
+        log(&format!(
+            "state file {} unreadable: {e}; starting without it",
+            path.display()
+        ));
+        return Ok(None);
+    }
     if bytes.len() > STATE_CAP {
         log(&format!(
             "state file {} exceeds {STATE_CAP} bytes, starting without it",
@@ -712,7 +800,7 @@ fn load_state(session: &str) -> Result<Option<String>> {
 /// user's whole environment, secrets included. Every failure is logged and
 /// otherwise ignored - the previous file stays untouched and the command
 /// result is unaffected.
-fn save_state(session: &str, state: &str) {
+fn save_state(session: &SessionId, state: &str) {
     if state.len() > STATE_CAP {
         // Unreachable today (read_pipe drops over-cap dumps); kept as a guard
         // so a future dump source cannot balloon the file.
@@ -726,18 +814,28 @@ fn save_state(session: &str, state: &str) {
         log("no $HOME, state not saved");
         return;
     };
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log(&format!("create {}: {e}; state not saved", dir.display()));
-        return;
+    // Skipping the setup syscalls when the directory already has the pinned
+    // mode keeps the steady-state save to one temp write plus rename.
+    let dir_ready = std::fs::metadata(&dir)
+        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o777 == 0o700);
+    if !dir_ready {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log(&format!("create {}: {e}; state not saved", dir.display()));
+            return;
+        }
+        // create_dir_all applies the process umask; pin the mode afterwards.
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            log(&format!("chmod 700 {}: {e}", dir.display()));
+            return;
+        }
     }
-    // create_dir_all applies the process umask; pin the mode afterwards.
-    if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
-        log(&format!("chmod 700 {}: {e}", dir.display()));
-        return;
-    }
-    // The pid keeps the temp name unique: one serve process runs one command,
-    // and distinct sessions use distinct state files.
-    let tmp = dir.join(format!(".{}.{}.tmp", session, std::process::id()));
+    // Pid plus wall-clock nanoseconds keep the temp name unique even when a
+    // killed process's pid is reused.
+    let tmp = dir.join(format!(
+        ".{session}.{}.{}.tmp",
+        std::process::id(),
+        tmp_nonce()
+    ));
     let saved = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -750,12 +848,57 @@ fn save_state(session: &str, state: &str) {
         std::fs::rename(&tmp, &path)
     })();
     match saved {
-        Ok(()) => log(&format!("state saved ({} bytes)", state.len())),
+        Ok(()) => {
+            log(&format!("state saved ({} bytes)", state.len()));
+            cleanup_stale_tmps(&dir, session);
+        },
         Err(e) => {
             log(&format!("state not saved: {e}"));
             let _ = std::fs::remove_file(&tmp);
         },
     }
+}
+
+/// Wall-clock nanoseconds since the Unix epoch.
+fn tmp_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// Remove temp state files of `session` left behind by a killed writer. Only
+/// files older than [`STALE_TMP_AGE`] are removed, so an in-flight save of a
+/// concurrent process is never pulled out from under it.
+fn cleanup_stale_tmps(dir: &Path, session: &SessionId) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_state_tmp(name, session) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TMP_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `name` is a temp state file of `session`
+/// (`.{session}.{pid}.{nonce}.tmp`).
+fn is_state_tmp(name: &str, session: &SessionId) -> bool {
+    name.strip_prefix(&format!(".{session}."))
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext == "tmp")
 }
 
 /// Signal the whole process group of the child.
@@ -797,11 +940,16 @@ fn log(msg: &str) {
     eprintln!("sp-serve: {msg}");
 }
 
-fn abbrev(s: &str) -> String {
-    const MAX: usize = 300;
-    if s.len() <= MAX {
-        s.to_owned()
-    } else {
-        format!("{}...(total {} bytes)", truncate_utf8(s, MAX), s.len())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_tmp_names_are_scoped_to_the_session() {
+        let session = SessionId::parse("default").unwrap();
+        assert!(is_state_tmp(".default.123.456.tmp", &session));
+        assert!(!is_state_tmp(".default.state", &session));
+        assert!(!is_state_tmp(".other.123.456.tmp", &session));
+        assert!(!is_state_tmp(".default.123.tmp.bak", &session));
     }
 }

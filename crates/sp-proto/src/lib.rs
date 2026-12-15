@@ -9,7 +9,8 @@
 
 pub mod session;
 
-use bytes::{Buf, BytesMut};
+use bytes::Buf;
+pub use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use session::{DEFAULT_NAME, MAX_LEN, SessionId, SessionNameError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -51,6 +52,20 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// `s` shortened to at most `max_bytes` bytes on a char boundary, with a
+/// `...(total N bytes)` suffix when truncation happened.
+#[must_use]
+pub fn abbreviate(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    format!(
+        "{}...(total {} bytes)",
+        truncate_utf8(s, max_bytes),
+        s.len()
+    )
 }
 
 /// Signals the initiator can forward to the remote process group.
@@ -218,13 +233,27 @@ pub enum ExecFrame<E = ExecRequest> {
 /// One decoded responder frame.
 #[derive(Debug, Clone)]
 pub enum EventFrame {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
+    Stdout(Bytes),
+    Stderr(Bytes),
     Exit(ExitReport),
     Pong(Pong),
 }
 
+/// Fixed frame header size: `[1-byte kind][u32 LE length]`.
+const HEADER_LEN: usize = 5;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+
+/// Parse a frame header, rejecting payload lengths the decoder refuses.
+///
+/// Shared by the stream and incremental decoders so both enforce the same
+/// limit and kind validation order.
+fn parse_header(hdr: &[u8]) -> Result<(u8, usize)> {
+    let len = u32::from_le_bytes(hdr[1..HEADER_LEN].try_into().expect("4 bytes")) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(Error::Protocol(format!("frame too large: {len}")));
+    }
+    Ok((hdr[0], len))
+}
 
 /// Read one initiator frame from a stream; `None` on clean EOF.
 ///
@@ -246,37 +275,35 @@ pub async fn read_event_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<
     read_frame_as(r, EventKind::try_from, decode_event).await
 }
 
-async fn read_frame_as<R, K, F, T>(
+async fn read_frame_as<R, K, F, P, T>(
     r: &mut R,
     kind_of: F,
-    decode: fn(K, Vec<u8>) -> Result<T>,
+    decode: fn(K, P) -> Result<T>,
 ) -> Result<Option<T>>
 where
     R: AsyncRead + Unpin,
     F: Fn(u8) -> Result<K>,
+    P: From<Vec<u8>>,
 {
     // Byte-counted header read: only zero bytes at the frame start is a clean
     // EOF. read_exact would collapse a 4-of-5-byte header into the same
     // UnexpectedEof, silently losing a truncated frame.
-    let mut hdr = [0u8; 5];
+    let mut hdr = [0u8; HEADER_LEN];
     let mut filled = 0;
-    while filled < 5 {
+    while filled < HEADER_LEN {
         let n = r.read(&mut hdr[filled..]).await?;
         if n == 0 {
             if filled == 0 {
                 return Ok(None);
             }
             return Err(Error::Protocol(format!(
-                "connection closed mid-frame: partial header ({filled}/5 bytes)"
+                "connection closed mid-frame: partial header ({filled}/{HEADER_LEN} bytes)"
             )));
         }
         filled += n;
     }
-    let kind = kind_of(hdr[0])?;
-    let len = u32::from_le_bytes(hdr[1..5].try_into().expect("4 bytes")) as usize;
-    if len > MAX_PAYLOAD {
-        return Err(Error::Protocol(format!("frame too large: {len}")));
-    }
+    let (raw_kind, len) = parse_header(&hdr)?;
+    let kind = kind_of(raw_kind)?;
     let mut payload = Vec::with_capacity(len);
     while payload.len() < len {
         // read_buf fills the reserved capacity directly: no zero-init pass.
@@ -288,7 +315,7 @@ where
             )));
         }
     }
-    decode(kind, payload).map(Some)
+    decode(kind, P::from(payload)).map(Some)
 }
 
 /// Buffer capacity kept across pushes once fully consumed; anything larger
@@ -310,32 +337,44 @@ impl EventDecoder {
         Self::default()
     }
 
-    /// Feed one chunk; returns every frame that became complete.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<EventFrame>> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        loop {
-            if self.buf.len() < 5 {
-                break;
-            }
-            let len = u32::from_le_bytes(self.buf[1..5].try_into().expect("4 bytes")) as usize;
-            if len > MAX_PAYLOAD {
-                return Err(Error::Protocol(format!("frame too large: {len}")));
-            }
-            if self.buf.len() < 5 + len {
-                break;
-            }
-            let kind = EventKind::try_from(self.buf[0])?;
-            let payload = self.buf[5..5 + len].to_vec();
-            // advance consumes in O(1); drain would memmove the remainder.
-            self.buf.advance(5 + len);
+    /// Feed one chunk, appending every frame that became complete to `out`.
+    ///
+    /// A chunk holding whole frames is decoded in place, so payloads share
+    /// the chunk's allocation; only an incomplete tail is copied into the
+    /// carry buffer.
+    pub fn push(&mut self, chunk: Bytes, out: &mut Vec<EventFrame>) -> Result<()> {
+        let mut data = if self.buf.is_empty() {
+            chunk
+        } else {
+            self.buf.extend_from_slice(&chunk);
+            std::mem::take(&mut self.buf).freeze()
+        };
+        while let Some((kind, payload)) = split_event_frame(&mut data)? {
             out.push(decode_event(kind, payload)?);
+        }
+        if !data.is_empty() {
+            self.buf.extend_from_slice(&data);
         }
         if self.buf.is_empty() && self.buf.capacity() > KEEP_CAPACITY {
             self.buf = BytesMut::new();
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+/// Split one complete responder frame off the front of `data`; `None` while
+/// the header or payload is incomplete. Advances `data` past the frame.
+fn split_event_frame(data: &mut Bytes) -> Result<Option<(EventKind, Bytes)>> {
+    if data.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let (raw_kind, len) = parse_header(&data[..HEADER_LEN])?;
+    let kind = EventKind::try_from(raw_kind)?;
+    if data.len() < HEADER_LEN + len {
+        return Ok(None);
+    }
+    data.advance(HEADER_LEN);
+    Ok(Some((kind, data.split_to(len))))
 }
 
 fn decode_exec<E: DeserializeOwned>(kind: ExecKind, payload: Vec<u8>) -> Result<ExecFrame<E>> {
@@ -348,7 +387,7 @@ fn decode_exec<E: DeserializeOwned>(kind: ExecKind, payload: Vec<u8>) -> Result<
     })
 }
 
-fn decode_event(kind: EventKind, payload: Vec<u8>) -> Result<EventFrame> {
+fn decode_event(kind: EventKind, payload: Bytes) -> Result<EventFrame> {
     Ok(match kind {
         EventKind::Stdout => EventFrame::Stdout(payload),
         EventKind::Stderr => EventFrame::Stderr(payload),
@@ -361,101 +400,102 @@ fn json<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T> {
     serde_json::from_slice(payload).map_err(|e| Error::Protocol(format!("bad frame payload: {e}")))
 }
 
+/// Append the encoding of one initiator frame to `buf`.
+pub fn encode_exec_frame_into<E: Serialize>(buf: &mut Vec<u8>, frame: &ExecFrame<E>) -> Result<()> {
+    match frame {
+        ExecFrame::Exec(req) => encode_json_frame(buf, ExecKind::Exec as u8, req),
+        ExecFrame::StdinData(d) => push_raw_frame(buf, ExecKind::StdinData as u8, d),
+        ExecFrame::StdinEof => push_raw_frame(buf, ExecKind::StdinEof as u8, &[]),
+        ExecFrame::Signal(s) => encode_json_frame(buf, ExecKind::Signal as u8, s),
+        ExecFrame::Ping => push_raw_frame(buf, ExecKind::Ping as u8, &[]),
+    }
+}
+
+/// Append an initiator `Exec` frame serialized from a borrowed payload;
+/// avoids cloning a large request just to build an owned [`ExecFrame`].
+pub fn encode_exec_request_into<E: Serialize>(buf: &mut Vec<u8>, req: &E) -> Result<()> {
+    encode_json_frame(buf, ExecKind::Exec as u8, req)
+}
+
+/// Append the encoding of one responder frame to `buf`.
+pub fn encode_event_frame_into(buf: &mut Vec<u8>, frame: &EventFrame) -> Result<()> {
+    match frame {
+        EventFrame::Stdout(d) => push_raw_frame(buf, EventKind::Stdout as u8, d),
+        EventFrame::Stderr(d) => push_raw_frame(buf, EventKind::Stderr as u8, d),
+        EventFrame::Exit(r) => encode_json_frame(buf, EventKind::Exit as u8, r),
+        EventFrame::Pong(p) => encode_json_frame(buf, EventKind::Pong as u8, p),
+    }
+}
+
 /// Encode one initiator frame to wire bytes.
 pub fn encode_exec_frame<E: Serialize>(frame: &ExecFrame<E>) -> Result<Vec<u8>> {
-    let (kind, payload): (u8, Vec<u8>) = match frame {
-        ExecFrame::Exec(req) => (ExecKind::Exec as u8, serde_json::to_vec(req)?),
-        ExecFrame::StdinData(d) => (ExecKind::StdinData as u8, d.clone()),
-        ExecFrame::StdinEof => (ExecKind::StdinEof as u8, Vec::new()),
-        ExecFrame::Signal(s) => (ExecKind::Signal as u8, serde_json::to_vec(s)?),
-        ExecFrame::Ping => (ExecKind::Ping as u8, Vec::new()),
-    };
-    encode_raw(kind, &payload)
+    let mut buf = Vec::new();
+    encode_exec_frame_into(&mut buf, frame)?;
+    Ok(buf)
 }
 
 /// Encode one responder frame to wire bytes.
 pub fn encode_event_frame(frame: &EventFrame) -> Result<Vec<u8>> {
-    let (kind, payload): (u8, Vec<u8>) = match frame {
-        EventFrame::Stdout(d) => (EventKind::Stdout as u8, d.clone()),
-        EventFrame::Stderr(d) => (EventKind::Stderr as u8, d.clone()),
-        EventFrame::Exit(r) => (EventKind::Exit as u8, serde_json::to_vec(r)?),
-        EventFrame::Pong(p) => (EventKind::Pong as u8, serde_json::to_vec(p)?),
-    };
-    encode_raw(kind, &payload)
-}
-
-fn encode_raw(kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    let hdr = frame_header(kind, payload.len())?;
-    let mut buf = Vec::with_capacity(5 + payload.len());
-    buf.extend_from_slice(&hdr);
-    buf.extend_from_slice(payload);
+    let mut buf = Vec::new();
+    encode_event_frame_into(&mut buf, frame)?;
     Ok(buf)
 }
 
-/// Header for one frame: `[kind][u32 LE len]`.
-fn frame_header(kind: u8, len: usize) -> Result<[u8; 5]> {
+fn push_raw_frame(buf: &mut Vec<u8>, kind: u8, payload: &[u8]) -> Result<()> {
+    let hdr = frame_header(kind, payload.len())?;
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Reserve the header, serialize the JSON payload straight into `buf`, then
+/// patch the header: one buffer, no intermediate payload allocation.
+fn encode_json_frame<E: Serialize>(buf: &mut Vec<u8>, kind: u8, payload: &E) -> Result<()> {
+    let start = buf.len();
+    buf.extend_from_slice(&[0u8; HEADER_LEN]);
+    serde_json::to_writer(&mut *buf, payload)?;
+    let len = buf.len() - start - HEADER_LEN;
+    let hdr = frame_header(kind, len)?;
+    buf[start..start + HEADER_LEN].copy_from_slice(&hdr);
+    Ok(())
+}
+
+/// Header for one frame: `[kind][u32 LE len]`; rejects lengths the decoder
+/// would refuse, so an encoder cannot produce a frame the peer rejects.
+fn frame_header(kind: u8, len: usize) -> Result<[u8; HEADER_LEN]> {
+    if len > MAX_PAYLOAD {
+        return Err(Error::Protocol(format!("frame too large: {len}")));
+    }
     let len = u32::try_from(len).map_err(|_| Error::Protocol(format!("frame too large: {len}")))?;
-    let mut hdr = [0u8; 5];
+    let mut hdr = [0u8; HEADER_LEN];
     hdr[0] = kind;
-    hdr[1..5].copy_from_slice(&len.to_le_bytes());
+    hdr[1..HEADER_LEN].copy_from_slice(&len.to_le_bytes());
     Ok(hdr)
 }
 
-/// Raw payloads below this size are packed into one contiguous buffer; copying
-/// a few KiB costs less than the second write syscall that a split write adds.
-/// Larger payloads are written as header + payload with no copy.
-const PACKED_PAYLOAD_MAX: usize = 8 * 1024;
-
-/// Write one initiator frame.
+/// Write one initiator frame as a single `write_all`.
 ///
-/// Large raw payloads ([`ExecFrame::StdinData`]) are written directly from
-/// `frame` as two writes (header, then payload) instead of being copied into
-/// one buffer. This requires an exclusive writer per stream: the two writes
-/// must not interleave with another frame's. Every write path of this
-/// protocol is an exclusive task by design.
+/// Encodes into one buffer instead of splitting large payloads across two
+/// writes: one extra copy of a bounded payload is cheaper than a second write
+/// round trip through the async writer, and the frame stays contiguous on the
+/// wire. Requires an exclusive writer per stream (every write path of this
+/// protocol is an exclusive task by design).
 pub async fn write_exec_frame<W, E>(w: &mut W, frame: &ExecFrame<E>) -> Result<()>
 where
     W: AsyncWrite + Unpin,
     E: Serialize,
 {
-    match frame {
-        ExecFrame::StdinData(d) if d.len() >= PACKED_PAYLOAD_MAX => {
-            write_raw(w, ExecKind::StdinData as u8, d).await
-        },
-        _ => {
-            w.write_all(&encode_exec_frame(frame)?).await?;
-            Ok(())
-        },
-    }
+    let mut buf = Vec::new();
+    encode_exec_frame_into(&mut buf, frame)?;
+    w.write_all(&buf).await?;
+    Ok(())
 }
 
-/// Write one responder frame.
-///
-/// Large raw payloads ([`EventFrame::Stdout`], [`EventFrame::Stderr`]) are
-/// written directly from `frame` as two writes (header, then payload) instead
-/// of being copied into one buffer. This requires an exclusive writer per
-/// stream: the two writes must not interleave with another frame's. Every
-/// write path of this protocol is an exclusive task by design.
+/// Write one responder frame as a single `write_all`; see [`write_exec_frame`].
 pub async fn write_event_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &EventFrame) -> Result<()> {
-    match frame {
-        EventFrame::Stdout(d) if d.len() >= PACKED_PAYLOAD_MAX => {
-            write_raw(w, EventKind::Stdout as u8, d).await
-        },
-        EventFrame::Stderr(d) if d.len() >= PACKED_PAYLOAD_MAX => {
-            write_raw(w, EventKind::Stderr as u8, d).await
-        },
-        _ => {
-            w.write_all(&encode_event_frame(frame)?).await?;
-            Ok(())
-        },
-    }
-}
-
-/// Copy-free frame write: header and payload as two writes.
-async fn write_raw<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, payload: &[u8]) -> Result<()> {
-    let hdr = frame_header(kind, payload.len())?;
-    w.write_all(&hdr).await?;
-    w.write_all(payload).await?;
+    let mut buf = Vec::new();
+    encode_event_frame_into(&mut buf, frame)?;
+    w.write_all(&buf).await?;
     Ok(())
 }
 
@@ -558,8 +598,8 @@ mod tests {
 
     #[test]
     fn decoder_handles_split_and_joined_frames() {
-        let a = encode_event_frame(&EventFrame::Stdout(b"hello".to_vec())).unwrap();
-        let b = encode_event_frame(&EventFrame::Stderr(b"world".to_vec())).unwrap();
+        let a = encode_event_frame(&EventFrame::Stdout(Bytes::from_static(b"hello"))).unwrap();
+        let b = encode_event_frame(&EventFrame::Stderr(Bytes::from_static(b"world"))).unwrap();
         let mut wire = a.clone();
         wire.extend_from_slice(&b);
 
@@ -567,13 +607,28 @@ mod tests {
         // byte-by-byte: every split point must work
         let mut frames = Vec::new();
         for byte in &wire {
-            frames.extend(dec.push(&[*byte]).unwrap());
+            dec.push(Bytes::copy_from_slice(&[*byte]), &mut frames)
+                .unwrap();
         }
         assert_eq!(frames.len(), 2);
         match (&frames[0], &frames[1]) {
             (EventFrame::Stdout(x), EventFrame::Stderr(y)) => {
-                assert_eq!(x, b"hello");
-                assert_eq!(y, b"world");
+                assert_eq!(x.as_ref(), b"hello");
+                assert_eq!(y.as_ref(), b"world");
+            },
+            _ => panic!("wrong frames"),
+        }
+
+        // One chunk carrying both whole frames decodes in place into a reused
+        // output vector and keeps payload order.
+        frames.clear();
+        let mut dec = EventDecoder::new();
+        dec.push(Bytes::from(wire), &mut frames).unwrap();
+        assert_eq!(frames.len(), 2);
+        match (&frames[0], &frames[1]) {
+            (EventFrame::Stdout(x), EventFrame::Stderr(y)) => {
+                assert_eq!(x.as_ref(), b"hello");
+                assert_eq!(y.as_ref(), b"world");
             },
             _ => panic!("wrong frames"),
         }
@@ -585,12 +640,31 @@ mod tests {
         let mut hdr = vec![0x81];
         let too_large = u32::try_from(MAX_PAYLOAD).unwrap() + 1;
         hdr.extend_from_slice(&too_large.to_le_bytes());
-        assert!(dec.push(&hdr).is_err());
+        let mut out = Vec::new();
+        assert!(dec.push(Bytes::from(hdr), &mut out).is_err());
+    }
+
+    #[test]
+    fn frame_header_rejects_payloads_the_decoder_refuses() {
+        assert!(frame_header(EventKind::Stdout as u8, MAX_PAYLOAD).is_ok());
+        assert!(frame_header(EventKind::Stdout as u8, MAX_PAYLOAD + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_decoder_rejects_oversized_header() {
+        let mut wire = vec![EventKind::Stdout as u8];
+        let too_large = u32::try_from(MAX_PAYLOAD).unwrap() + 1;
+        wire.extend_from_slice(&too_large.to_le_bytes());
+        let mut cur = std::io::Cursor::new(wire);
+        match read_event_frame(&mut cur).await {
+            Err(Error::Protocol(msg)) => assert!(msg.contains("frame too large"), "{msg}"),
+            other => panic!("expected protocol error, got {other:?}"),
+        }
     }
 
     #[tokio::test]
     async fn eof_mid_frame_is_a_protocol_error_not_clean_eof() {
-        let wire = encode_event_frame(&EventFrame::Stdout(vec![7; 10])).unwrap();
+        let wire = encode_event_frame(&EventFrame::Stdout(Bytes::from(vec![7; 10]))).unwrap();
 
         // EOF before any header byte: clean end of stream.
         let mut cur = std::io::Cursor::new(Vec::new());
@@ -613,24 +687,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_payloads_take_the_split_write_path() {
-        // Above the threshold: written as header + payload writes, yet the
-        // wire bytes must equal the packed encoding.
-        let payload: Vec<u8> = (0..=PACKED_PAYLOAD_MAX)
+    async fn batched_encode_matches_single_frame_encoding() {
+        // `encode_*_into` appends into a caller buffer; batching several
+        // frames must produce exactly the concatenation of the single-frame
+        // encodings, and stay decodable as one stream.
+        let payload: Vec<u8> = (0..=32 * 1024)
             .map(|i| u8::try_from(i % 251).expect("fits in u8"))
             .collect();
+        let ev = EventFrame::Stdout(Bytes::from(payload.clone()));
+        let frames = [
+            EventFrame::Stdout(Bytes::from_static(b"a")),
+            ev.clone(),
+            EventFrame::Exit(ExitReport {
+                code: 0,
+                cwd: None,
+                error: None,
+                timed_out: false,
+            }),
+        ];
 
-        let ev = EventFrame::Stdout(payload.clone());
-        let mut buf = Vec::new();
-        write_event_frame(&mut buf, &ev).await.unwrap();
-        assert_eq!(buf, encode_event_frame(&ev).unwrap());
-        let mut cur = std::io::Cursor::new(&buf);
-        match read_event_frame(&mut cur).await.unwrap().unwrap() {
-            EventFrame::Stdout(d) => assert_eq!(d, payload),
+        let mut batch = Vec::new();
+        for f in &frames {
+            encode_event_frame_into(&mut batch, f).unwrap();
+        }
+        let mut single = Vec::new();
+        for f in &frames {
+            single.extend_from_slice(&encode_event_frame(f).unwrap());
+        }
+        assert_eq!(batch, single);
+
+        let mut dec = EventDecoder::new();
+        let mut decoded = Vec::new();
+        dec.push(Bytes::from(batch), &mut decoded).unwrap();
+        assert_eq!(decoded.len(), 3);
+        match &decoded[1] {
+            EventFrame::Stdout(d) => assert_eq!(d.as_ref(), payload.as_slice()),
             _ => panic!("wrong frame"),
         }
 
-        let ex = ExecFrame::<ExecRequest>::StdinData(payload);
+        // Borrowed Exec payload encoding matches the owned frame encoding.
+        let req = ServeExec {
+            session: "agent-a".into(),
+            command: "echo 'a'".into(),
+            args: vec!["x y".into()],
+            cwd: Some("/tmp".into()),
+            timeout_ms: Some(5000),
+        };
+        let mut borrowed = Vec::new();
+        encode_exec_request_into(&mut borrowed, &req).unwrap();
+        assert_eq!(borrowed, encode_exec_frame(&ExecFrame::Exec(req)).unwrap());
+
+        let ex = ExecFrame::<ExecRequest>::StdinData(payload.clone());
         let mut buf = Vec::new();
         write_exec_frame(&mut buf, &ex).await.unwrap();
         assert_eq!(buf, encode_exec_frame(&ex).unwrap());
@@ -640,7 +747,7 @@ mod tests {
             .unwrap()
             .unwrap()
         {
-            ExecFrame::StdinData(d) => assert_eq!(d.len(), PACKED_PAYLOAD_MAX + 1),
+            ExecFrame::StdinData(d) => assert_eq!(d, payload),
             _ => panic!("wrong frame"),
         }
     }
@@ -650,6 +757,14 @@ mod tests {
         // Wire compat: old clients never send `session`.
         let req: ExecRequest = serde_json::from_str(r#"{"host":"ls","command":"true"}"#).unwrap();
         assert_eq!(req.session, None);
+    }
+
+    #[test]
+    fn abbreviate_appends_the_total_length_only_when_truncated() {
+        assert_eq!(abbreviate("abc", 3), "abc");
+        let long = "ab你cd";
+        assert_eq!(abbreviate(long, 4), "ab...(total 7 bytes)");
+        assert_eq!(abbreviate(long, 5), "ab你...(total 7 bytes)");
     }
 
     #[test]

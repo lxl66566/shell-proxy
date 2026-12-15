@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 
 use russh::ChannelMsg;
 use sha2::{Digest, Sha256};
-use sp_proto::{EventDecoder, EventFrame, ExecFrame, ExitReport, ServeExec, Signal};
+use sp_proto::{Bytes, EventDecoder, EventFrame, ExecFrame, ExitReport, ServeExec, Signal};
 use spdlog::prelude::*;
 use tokio::{
     sync::{mpsc, watch},
@@ -72,11 +72,13 @@ pub enum StdinEvent {
     Eof,
 }
 
-/// Events a running execution emits.
+/// Events a running execution emits. Payloads are reference-counted slices
+/// handed straight from the SSH channel chunk, so the output path does not
+/// copy them until they are framed for the next hop.
 #[derive(Debug)]
 pub enum OutputEvent {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
+    Stdout(Bytes),
+    Stderr(Bytes),
 }
 
 /// Outcome of a finished execution.
@@ -282,7 +284,8 @@ impl ExecChannel {
             .map_err(|e| Error::Remote(format!("request exec {serve_path}: {e}")))?;
         let (mut reader, writer) = channel.split();
 
-        let exec_frame = sp_proto::encode_exec_frame(&ExecFrame::Exec(req.clone()))?;
+        let mut exec_frame = Vec::new();
+        sp_proto::encode_exec_request_into(&mut exec_frame, req)?;
         timeout(EXEC_SETUP_TIMEOUT, writer.data_bytes(exec_frame))
             .await
             .map_err(|_| exec_setup_timeout("send Exec frame", host))?
@@ -306,8 +309,8 @@ impl ExecChannel {
                     _ = reader_wake.changed() => break,
                 };
                 let ev = match msg {
-                    ChannelMsg::Data { data } => ChanEvent::Data(data.to_vec()),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => ChanEvent::Log(data.to_vec()),
+                    ChannelMsg::Data { data } => ChanEvent::Data(data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => ChanEvent::Log(data),
                     ChannelMsg::ExitStatus { exit_status } => ChanEvent::Status(exit_status),
                     ChannelMsg::Eof | ChannelMsg::Close => ChanEvent::Closed,
                     _ => continue,
@@ -334,9 +337,9 @@ impl ExecChannel {
         // see [`goes_out_of_band`]). A dedicated task keeps this path alive while
         // the forwarder is parked inside a data write on a full window, which is
         // precisely when an interrupt must get through (the forwarder cannot
-        // serve the signal lane from inside that park). Every signal is then
-        // relayed to the forwarder's in-band lane; for Term, Hup and Kill that
-        // frame is the actual delivery.
+        // serve the signal lane from inside that park). Term, Hup and Kill are
+        // relayed to the forwarder's in-band lane, where the signal frame is
+        // the actual delivery.
         let (inband_tx, mut inband_rx) = mpsc::channel::<Signal>(8);
         let sig_writer = Arc::clone(&writer);
         let mut sig_shutdown = shutdown_rx.clone();
@@ -356,25 +359,14 @@ impl ExecChannel {
                         // Shutdown mid-send: teardown owns the channel now.
                         None => break,
                     }
-                }
-                // In-band delivery (the frame is ordered behind queued stdin
-                // data, so it waits out a full window). For Int this only
-                // duplicates the request above; for Term, Hup and Kill it is the
-                // sole path - a drop there loses the signal.
-                if inband_tx.try_send(sig).is_err() {
-                    if goes_out_of_band(sig) {
-                        warn!(
-                            "in-band signal lane full, dropping {} signal (out-of-band request \
-                             already sent)",
-                            sig.as_str()
-                        );
-                    } else {
-                        warn!(
-                            "in-band signal lane full, dropping {} signal; it has no out-of-band \
-                             fallback",
-                            sig.as_str()
-                        );
-                    }
+                } else if inband_tx.try_send(sig).is_err() {
+                    // Term, Hup and Kill ride the in-band frame, which is
+                    // ordered behind queued stdin data; a full lane drops them.
+                    warn!(
+                        "in-band signal lane full, dropping {} signal; it has no out-of-band \
+                         fallback",
+                        sig.as_str()
+                    );
                 }
             }
         });
@@ -414,9 +406,8 @@ impl ExecChannel {
                 tokio::select! {
                     biased;
                     // Signal frames first: for Term, Hup and Kill this frame is
-                    // the delivery itself; for Int it only duplicates the
-                    // out-of-band request, but letting it overtake queued stdin
-                    // data keeps the latency down either way.
+                    // the delivery itself, so letting it overtake queued stdin
+                    // data keeps the latency down.
                     sig = inband_rx.recv() => {
                         if let Some(sig) = sig
                             && !send_signal_frame(&writer, &mut fwd_shutdown, sig).await
@@ -488,6 +479,7 @@ impl ExecChannel {
         // Control loop: decodes serve's output frames. It never touches the
         // write half - stdin and signals are the lanes consumed in open().
         let mut decoder = EventDecoder::new();
+        let mut frames: Vec<EventFrame> = Vec::new();
         let mut serve_log = ServeLog::default();
         let mut report: Option<ExitReport> = None;
         let mut serve_status: Option<u32> = None;
@@ -501,14 +493,12 @@ impl ExecChannel {
             match self.msg_rx.recv().await {
                 None | Some(ChanEvent::Closed) => break,
                 Some(ChanEvent::Data(bytes)) => {
-                    let frames = match decoder.push(&bytes) {
-                        Ok(frames) => frames,
-                        Err(e) => {
-                            decode_err = Some(e);
-                            break 'outer;
-                        },
-                    };
-                    for frame in frames {
+                    frames.clear();
+                    if let Err(e) = decoder.push(bytes, &mut frames) {
+                        decode_err = Some(e);
+                        break 'outer;
+                    }
+                    for frame in frames.drain(..) {
                         match frame {
                             EventFrame::Stdout(d) => {
                                 let _ = self.output.send(OutputEvent::Stdout(d)).await;
@@ -677,9 +667,9 @@ fn goes_out_of_band(sig: Signal) -> bool {
 }
 
 /// Send one in-band Signal frame, best-effort; returns false when the caller's
-/// loop must stop (shutdown fired or the transport is dead). This frame is the
-/// delivery path for Term, Hup and Kill; for Int it duplicates the out-of-band
-/// request the signal sender task already issued.
+/// loop must stop (shutdown fired or the transport is dead). This frame is
+/// the only delivery path for Term, Hup and Kill, which must not travel out of
+/// band (see [`goes_out_of_band`]).
 async fn send_signal_frame(
     writer: &russh::ChannelWriteHalf<russh::client::Msg>,
     shutdown: &mut watch::Receiver<bool>,
@@ -713,15 +703,19 @@ async fn send_frame(
     writer: &russh::ChannelWriteHalf<russh::client::Msg>,
     frame: &ExecFrame<ServeExec>,
 ) -> Result<()> {
+    // Encode into one buffer without cloning the frame payload, then hand the
+    // buffer to russh as a Bytes (zero-copy conversion).
+    let mut buf = Vec::new();
+    sp_proto::encode_exec_frame_into(&mut buf, frame)?;
     writer
-        .data_bytes(sp_proto::encode_exec_frame(frame)?)
+        .data_bytes(buf)
         .await
         .map_err(|e| Error::Remote(format!("send frame: {e}")))
 }
 
 enum ChanEvent {
-    Data(Vec<u8>),
-    Log(Vec<u8>),
+    Data(Bytes),
+    Log(Bytes),
     Status(u32),
     Closed,
 }
