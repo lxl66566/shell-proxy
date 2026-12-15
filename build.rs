@@ -9,17 +9,32 @@
 
 use std::{env, path::PathBuf};
 
-const TARGETS: [(&str, &str, &str); 2] = [
-    (
-        "SP_SERVE_X86_64",
-        "x86_64-unknown-linux-musl",
-        "sp-serve-x86_64",
-    ),
-    (
-        "SP_SERVE_AARCH64",
-        "aarch64-unknown-linux-musl",
-        "sp-serve-aarch64",
-    ),
+/// Embedded targets. The env-var names live only here; `src/embed.rs` receives
+/// them through `rustc-env` instead of keeping a second copy.
+struct Target {
+    /// Env var accepting a path to a prebuilt binary.
+    env_var: &'static str,
+    /// `rustc-env` key carrying `env_var` to `src/embed.rs`.
+    var_key: &'static str,
+    /// Cross-build target triple directory.
+    triple: &'static str,
+    /// Output file name inside `OUT_DIR`.
+    out_name: &'static str,
+}
+
+const TARGETS: [Target; 2] = [
+    Target {
+        env_var: "SP_SERVE_X86_64",
+        var_key: "SP_SERVE_X86_64_ENV_VAR",
+        triple: "x86_64-unknown-linux-musl",
+        out_name: "sp-serve-x86_64",
+    },
+    Target {
+        env_var: "SP_SERVE_AARCH64",
+        var_key: "SP_SERVE_AARCH64_ENV_VAR",
+        triple: "aarch64-unknown-linux-musl",
+        out_name: "sp-serve-aarch64",
+    },
 ];
 
 fn main() {
@@ -41,55 +56,77 @@ fn main() {
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    for (env_var, triple, out_name) in TARGETS {
-        println!("cargo:rerun-if-env-changed={env_var}");
+    for target in &TARGETS {
+        println!("cargo:rerun-if-env-changed={}", target.env_var);
+        println!("cargo:rustc-env={}={}", target.var_key, target.env_var);
         // Watch the candidate path unconditionally: after a placeholder build,
         // a later cross-build dropping the binary there must re-run the embed.
         // (Emitting any rerun directive disables cargo's default
-        // rebuild-on-any-change, so this must not depend on `src` being Some.)
-        let candidate = target_dir.join(triple).join("release").join("sp-serve");
+        // rebuild-on-any-change, so this must not depend on the source.)
+        let candidate = target_dir
+            .join(target.triple)
+            .join("release")
+            .join("sp-serve");
         println!("cargo:rerun-if-changed={}", candidate.display());
-        let src = env::var_os(env_var)
-            .map(PathBuf::from)
+
+        let configured = env::var_os(target.env_var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        // A variable pointing at a missing file is a typo, not an unset
+        // variable: report the path instead of claiming it is not set.
+        if let Some(p) = &configured
+            && !p.is_file()
+        {
+            println!(
+                "cargo:warning={} is set to {}, but that file does not exist",
+                target.env_var,
+                p.display()
+            );
+        }
+        let src = configured
+            .as_ref()
             .filter(|p| p.is_file())
+            .cloned()
             .or_else(|| candidate.is_file().then(|| candidate.clone()));
-        let dest = out_dir.join(out_name);
+        let dest = out_dir.join(target.out_name);
         if let Some(p) = src {
             println!("cargo:rerun-if-changed={}", p.display());
             std::fs::copy(&p, &dest).expect("copy sp-serve binary");
         } else {
-            println!(
-                "cargo:warning={env_var} is not set and {} was not found; embedding an empty \
-                 placeholder. Remote deploy will fail until you cross-build sp-serve there or \
-                 point {env_var} at the binary",
-                candidate.display()
-            );
+            if configured.is_none() {
+                println!(
+                    "cargo:warning={} is not set and {} was not found; embedding an empty \
+                     placeholder. Remote deploy will fail until you cross-build sp-serve there or \
+                     point {} at the binary",
+                    target.env_var,
+                    candidate.display(),
+                    target.env_var
+                );
+            } else {
+                println!(
+                    "cargo:warning=embedding an empty placeholder for {}; remote deploy to {} \
+                     will fail until the prebuilt sp-serve exists",
+                    target.out_name, target.triple
+                );
+            }
             std::fs::write(&dest, []).expect("write empty placeholder");
         }
     }
 }
 
-/// `package.version` of the sp-serve manifest. A line scan avoids a build-time
-/// toml dependency; the manifest is small, hand-written and package-owned.
+/// `package.version` of the sp-serve manifest.
 fn package_version(path: &std::path::Path) -> String {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut in_package = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-        } else if in_package
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "version"
-            && let Some(v) = value
-                .trim()
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-            && !v.is_empty()
-        {
-            return v.to_owned();
-        }
-    }
-    panic!("no [package] version in {}", path.display());
+    let doc: toml::Table =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let version = doc
+        .get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .filter(|v| !v.is_empty());
+    version.map_or_else(
+        || panic!("no [package] version in {}", path.display()),
+        str::to_owned,
+    )
 }

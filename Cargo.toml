@@ -66,7 +66,11 @@ toml       = "1"
 [dev-dependencies]
 tempfile = "3"
 
+[build-dependencies]
+toml = "1"
+
 [target."cfg(unix)".dependencies]
+libc        = "0.2"
 signal-hook = "0.4"
 
 [target."cfg(windows)".dependencies]

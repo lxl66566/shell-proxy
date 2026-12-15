@@ -27,12 +27,13 @@ impl Arch {
         }
     }
 
-    /// Env var naming a prebuilt binary path (used by `build.rs`).
+    /// Env var naming a prebuilt binary path (used by `build.rs`). The names
+    /// are defined once in `build.rs` and forwarded as `rustc-env` values.
     #[must_use]
     pub fn env_var(self) -> &'static str {
         match self {
-            Self::X86_64 => "SP_SERVE_X86_64",
-            Self::Aarch64 => "SP_SERVE_AARCH64",
+            Self::X86_64 => env!("SP_SERVE_X86_64_ENV_VAR"),
+            Self::Aarch64 => env!("SP_SERVE_AARCH64_ENV_VAR"),
         }
     }
 }

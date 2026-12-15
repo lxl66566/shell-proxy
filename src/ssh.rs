@@ -14,18 +14,19 @@ use russh::{
         self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
         agent::client::AgentClient,
         check_known_hosts_path, ssh_key,
-        ssh_key::known_hosts::{Entry, HostPatterns, Marker},
+        ssh_key::known_hosts::{Entry, Marker},
     },
 };
 use tokio::{
+    io::AsyncReadExt,
     net::TcpStream,
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     time::Instant,
 };
 
 use crate::{
     error::Error,
-    ssh_config::{ResolvedHost, expand_proxy_command},
+    ssh_config::{IdentityAgent, Proxy, ResolvedHost, expand_proxy_command, proxy_jump_argv},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -63,7 +64,7 @@ impl client::Handler for ClientHandler {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        match self.decide_server_key(key) {
+        match self.check_key(key).await {
             HostKeyDecision::Accept => Ok(true),
             HostKeyDecision::Reject(reason) => {
                 *self.hostkey_reason.lock().expect("hostkey lock") = Some(reason);
@@ -73,43 +74,63 @@ impl client::Handler for ClientHandler {
     }
 }
 
-impl ClientHandler {
-    fn decide_server_key(&self, key: &PublicKeyOrCertificate) -> HostKeyDecision {
-        // HostKeyAlias replaces the hostname in every known_hosts form; the
-        // resolved hostname must not be used for lookup when it is set.
-        let record_host = self
-            .resolved
-            .host_key_alias
-            .as_deref()
-            .unwrap_or(&self.resolved.hostname);
-        let endpoint = format!("{}:{}", self.resolved.hostname, self.resolved.port);
-        // Real files only: `ssh -G` emits /dev/null and platform placeholders
-        // (e.g. __PROGRAMDATA__) that must be skipped, plus missing defaults.
-        let files: Vec<&Path> = self
-            .resolved
-            .known_hosts_files
-            .iter()
-            .filter(|p| p.as_os_str() != "/dev/null" && p.is_file())
-            .map(PathBuf::as_path)
-            .collect();
+/// Server key material extracted from the russh callback for the blocking
+/// known_hosts check.
+enum ServerKey {
+    Plain(ssh_key::PublicKey),
+    Certificate(ssh_key::PublicKey),
+}
 
-        match key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => decide_host_key(
-                &endpoint,
-                record_host,
-                self.resolved.strict_host_keys,
-                &files,
-                |path| check_known_host_file(path, record_host, self.resolved.port, key, false),
-            ),
-            PublicKeyOrCertificate::Certificate(cert) => decide_certificate(
-                &endpoint,
-                record_host,
-                self.resolved.port,
-                self.resolved.strict_host_keys,
-                &files,
-                &ssh_key::PublicKey::new(cert.public_key().clone(), ""),
-            ),
-        }
+impl ClientHandler {
+    /// Decide a server key against known_hosts. The file IO runs in a
+    /// blocking task so large known_hosts files never stall a tokio worker.
+    async fn check_key(&self, key: &PublicKeyOrCertificate) -> HostKeyDecision {
+        let probe = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => ServerKey::Plain(key.clone()),
+            PublicKeyOrCertificate::Certificate(cert) => {
+                ServerKey::Certificate(ssh_key::PublicKey::new(cert.public_key().clone(), ""))
+            },
+        };
+        let resolved = self.resolved.clone();
+        tokio::task::spawn_blocking(move || decide_server_key(&resolved, &probe))
+            .await
+            .unwrap_or_else(|e| HostKeyDecision::Reject(format!("host key check task failed: {e}")))
+    }
+}
+
+fn decide_server_key(resolved: &ResolvedHost, key: &ServerKey) -> HostKeyDecision {
+    // HostKeyAlias replaces the hostname in every known_hosts form; the
+    // resolved hostname must not be used for lookup when it is set.
+    let record_host = resolved
+        .host_key_alias
+        .as_deref()
+        .unwrap_or(&resolved.hostname);
+    let endpoint = format!("{}:{}", resolved.hostname, resolved.port);
+    // Real files only: `ssh -G` emits /dev/null and platform placeholders
+    // that must be skipped, plus missing defaults.
+    let files: Vec<&Path> = resolved
+        .known_hosts_files
+        .iter()
+        .filter(|p| p.as_os_str() != "/dev/null" && p.is_file())
+        .map(PathBuf::as_path)
+        .collect();
+
+    match key {
+        ServerKey::Plain(k) => decide_host_key(
+            &endpoint,
+            record_host,
+            resolved.strict_host_keys,
+            &files,
+            |path| check_known_host_file(path, record_host, resolved.port, k, false),
+        ),
+        ServerKey::Certificate(k) => decide_certificate(
+            &endpoint,
+            record_host,
+            resolved.port,
+            resolved.strict_host_keys,
+            &files,
+            k,
+        ),
     }
 }
 
@@ -152,6 +173,9 @@ enum KnownHostCheck {
     Matched,
     /// The file has no entry for the host.
     Absent,
+    /// The file exists but cannot be read; the real IO cause is kept so a
+    /// rejection explains it instead of claiming the host is unrecorded.
+    Unreadable { detail: String },
     /// The file records a different key of the same algorithm for the host.
     Changed { line: String },
     /// The file revokes this key.
@@ -203,10 +227,14 @@ where
     F: FnMut(&Path) -> KnownHostCheck,
 {
     let mut checked: Vec<&Path> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for path in files {
         match check(path) {
             KnownHostCheck::Matched => return HostKeyDecision::Accept,
             KnownHostCheck::Absent => checked.push(path),
+            KnownHostCheck::Unreadable { detail } => {
+                unreadable.push(format!("{}: {detail}", path.display()));
+            },
             KnownHostCheck::Revoked { line } => {
                 return HostKeyDecision::Reject(format!(
                     "host key of {endpoint} is revoked ({} line {line})",
@@ -235,12 +263,20 @@ where
         return HostKeyDecision::Accept;
     }
     if checked.is_empty() {
-        // sp never writes known_hosts, so an empty file set is not first-use
-        // trust but a permanent skip of key verification; refuse instead.
+        if unreadable.is_empty() {
+            // sp never writes known_hosts, so an empty file set is not first-use
+            // trust but a permanent skip of key verification; refuse instead.
+            return HostKeyDecision::Reject(format!(
+                "no readable known_hosts file to verify the host key of {endpoint}; sp does not \
+                 write known_hosts, run `ssh {record_host} true` once on this machine so OpenSSH \
+                 records the key"
+            ));
+        }
+        // Files exist but none could be read: report the real cause instead of
+        // advising to record the key again.
         return HostKeyDecision::Reject(format!(
-            "no readable known_hosts file to verify the host key of {endpoint}; sp does not write \
-             known_hosts, run `ssh {record_host} true` once on this machine so OpenSSH records \
-             the key"
+            "no readable known_hosts file to verify the host key of {endpoint}: {}",
+            unreadable.join(", ")
         ));
     }
     let names = checked
@@ -248,18 +284,22 @@ where
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    HostKeyDecision::Reject(format!(
+    let mut reason = format!(
         "host key of {endpoint} not found in {names}; connect once with `ssh {record_host} true` \
          to record it"
-    ))
+    );
+    if !unreadable.is_empty() {
+        reason = format!("{reason} (could not read {})", unreadable.join(", "));
+    }
+    HostKeyDecision::Reject(reason)
 }
 
 /// Check one known_hosts file for `server_key` of `record_host`:`port`.
 ///
 /// Non-hashed entries are matched by our OpenSSH-compatible scanner; hashed
-/// (`|1|`) entries are delegated to russh's HMAC-SHA1 checker as a fallback.
-/// `cert` is set when the server presented a certificate, for which only
-/// revocation can decide.
+/// (`|1|`) entries are delegated to russh's HMAC-SHA1 checker, which re-reads
+/// the file only when a `|1|` entry is present. `cert` is set when the server
+/// presented a certificate, for which only revocation can decide.
 fn check_known_host_file(
     path: &Path,
     record_host: &str,
@@ -268,19 +308,26 @@ fn check_known_host_file(
     cert: bool,
 ) -> KnownHostCheck {
     let lookup = host_key_lookup_name(record_host, port);
-    let scan = match std::fs::read(path) {
-        Ok(bytes) => scan_known_hosts(&String::from_utf8_lossy(&bytes), &lookup, server_key, cert),
-        Err(_) => KnownHostCheck::Absent,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KnownHostCheck::Absent,
+        Err(e) => {
+            return KnownHostCheck::Unreadable {
+                detail: e.to_string(),
+            };
+        },
     };
-    match scan {
-        KnownHostCheck::Absent => KnownHostCheck::from_hashed_fallback(check_known_hosts_path(
-            record_host,
-            port,
-            server_key,
-            path,
-        )),
-        other => other,
+    let text = String::from_utf8_lossy(&bytes);
+    let scan = scan_known_hosts(&text, &lookup, server_key, cert);
+    if !matches!(scan, KnownHostCheck::Absent) || !text.contains("|1|") {
+        return scan;
     }
+    KnownHostCheck::from_hashed_fallback(check_known_hosts_path(
+        record_host,
+        port,
+        server_key,
+        path,
+    ))
 }
 
 /// The name a host key is recorded under in known_hosts: `host` on the
@@ -294,8 +341,8 @@ fn host_key_lookup_name(host: &str, port: u16) -> String {
     }
 }
 
-/// Scan known_hosts text for `lookup` (already lowercased form of the record
-/// name). OpenSSH matching semantics:
+/// Scan known_hosts text for `lookup` (the record name, e.g. `host` or
+/// `[host]:port`). OpenSSH matching semantics:
 ///
 /// - comma-separated patterns with `*`/`?` wildcards and `!` negation, case-insensitive;
 /// - `@revoked` entries reject the named key itself (checked for every line so revocation wins over
@@ -312,6 +359,7 @@ fn scan_known_hosts(
     server_key: &ssh_key::PublicKey,
     cert: bool,
 ) -> KnownHostCheck {
+    let lookup = lookup.to_ascii_lowercase();
     let mut verdict = KnownHostCheck::Absent;
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -319,11 +367,28 @@ fn scan_known_hosts(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // Cheap prefilter before parsing the key: lines that name another
+        // host (or hashed entries, handled by the russh fallback) cannot
+        // affect this lookup. Marker lines are always parsed because
+        // revocation ignores the host list.
+        let mut fields = line.split_whitespace();
+        let first = fields.next().unwrap_or_default();
+        let host_field = if first.starts_with('@') {
+            None
+        } else {
+            Some(first)
+        };
+        let host_match = host_field
+            .map(|h| !h.starts_with("|1|") && match_pattern_list_lower(&lookup, h.split(',')));
+        if host_match == Some(false) {
+            continue;
+        }
         let Ok(entry) = line.parse::<Entry>() else {
             // A line the parser rejects that still names our host must not be
             // ignored (it could be the entry that would match); lines for
             // other hosts are skipped, like OpenSSH does.
-            if !matches!(verdict, KnownHostCheck::Matched) && raw_entry_targets_host(line, lookup) {
+            if !matches!(verdict, KnownHostCheck::Matched) && raw_entry_targets_host(line, &lookup)
+            {
                 return KnownHostCheck::Malformed {
                     detail: format!("line {line_no}"),
                 };
@@ -343,18 +408,10 @@ fn scan_known_hosts(
             // verify; they must not be treated as host keys.
             Some(Marker::CertAuthority) => {},
             None => {
-                if cert {
-                    // Plain entries never authorize a certificate.
-                    continue;
-                }
-                let matched = match entry.host_patterns() {
-                    HostPatterns::Patterns(patterns) => {
-                        match_pattern_list(lookup, patterns.iter().map(String::as_str))
-                    },
-                    // Hashed entries are the russh fallback's domain.
-                    HostPatterns::HashedName { .. } => false,
-                };
-                if !matched {
+                if cert || host_match != Some(true) {
+                    // Plain entries never authorize a certificate, and the
+                    // prefilter already rejected lines for other hosts and
+                    // hashed entries (left to the russh fallback).
                     continue;
                 }
                 let recorded = entry.public_key();
@@ -396,14 +453,22 @@ fn raw_entry_targets_host(line: &str, lookup: &str) -> bool {
 /// `*`/`?` wildcards, case-insensitive; a matching `!` negation vetoes the
 /// whole list immediately.
 fn match_pattern_list<'a>(host: &str, patterns: impl IntoIterator<Item = &'a str>) -> bool {
-    let host = host.to_ascii_lowercase();
+    match_pattern_list_lower(&host.to_ascii_lowercase(), patterns)
+}
+
+/// [`match_pattern_list`] for an already lowercased host, avoiding a per-line
+/// allocation while scanning a known_hosts file.
+fn match_pattern_list_lower<'a>(
+    host_lower: &str,
+    patterns: impl IntoIterator<Item = &'a str>,
+) -> bool {
     let mut got_positive = false;
     for pattern in patterns {
         let (negated, pattern) = match pattern.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, pattern),
         };
-        if match_pattern(&host, &pattern.to_ascii_lowercase()) {
+        if match_pattern_lower(host_lower, pattern) {
             if negated {
                 return false;
             }
@@ -413,9 +478,13 @@ fn match_pattern_list<'a>(host: &str, patterns: impl IntoIterator<Item = &'a str
     got_positive
 }
 
-/// OpenSSH `match_pattern`: `*` matches any sequence (including empty), `?`
-/// any single character. Iterative backtracking matcher.
-fn match_pattern(mut s: &str, mut pattern: &str) -> bool {
+/// OpenSSH `match_pattern` for a lowercased subject: `*` matches any
+/// sequence (including empty), `?` any single character, case-insensitive.
+/// Iterative backtracking; the pattern is folded as it is consumed so no
+/// allocation is needed per line.
+fn match_pattern_lower(s_lower: &str, pattern: &str) -> bool {
+    let mut s = s_lower;
+    let mut pattern = pattern;
     // Last `*`: (pattern after it, subject position when it was seen).
     let mut star: Option<(&str, &str)> = None;
     loop {
@@ -428,6 +497,7 @@ fn match_pattern(mut s: &str, mut pattern: &str) -> bool {
             expected => {
                 let mut c = s.chars();
                 let actual = c.next();
+                let expected = expected.map(|ch| ch.to_ascii_lowercase());
                 let matched = match expected {
                     Some('?') => actual.is_some(),
                     Some(ch) => actual == Some(ch),
@@ -458,6 +528,13 @@ fn match_pattern(mut s: &str, mut pattern: &str) -> bool {
     }
 }
 
+/// OpenSSH `match_pattern`: `*` matches any sequence (including empty), `?`
+/// any single character, case-insensitive. Iterative backtracking matcher.
+#[cfg(test)]
+fn match_pattern(s: &str, pattern: &str) -> bool {
+    match_pattern_lower(&s.to_ascii_lowercase(), pattern)
+}
+
 /// Handle alias used across the crate.
 pub type SshHandle = Handle<ClientHandler>;
 
@@ -480,11 +557,35 @@ impl SshConnection {
     }
 }
 
+/// How the local proxy child is launched.
+enum ProxyInvocation {
+    /// argv for a command sp builds itself (ProxyJump); no shell is involved.
+    Argv(Vec<String>),
+    /// User-configured ProxyCommand string; a shell command by definition.
+    Shell(String),
+}
+
+impl ProxyInvocation {
+    /// Command text shown in errors.
+    fn describe(&self) -> String {
+        match self {
+            Self::Argv(argv) => argv.join(" "),
+            Self::Shell(cmd) => cmd.clone(),
+        }
+    }
+}
+
+/// Captured stderr tail of a proxy child.
+type StderrTail = Arc<Mutex<Vec<u8>>>;
+
+/// Bytes of a proxy child's stderr kept for failure messages.
+const PROXY_STDERR_TAIL: usize = 4096;
+
 /// Connect and authenticate to `resolved`.
 ///
 /// The establishment is bounded: TCP by `connecttimeout` (15s default),
 /// handshake and authentication by one shared deadline (`connecttimeout`,
-/// 30s default). A wedged peer or a hung ProxyCommand child fails with a
+/// 30s default). A wedged peer or a hung proxy child fails with a
 /// stage-named timeout error instead of hanging the caller forever.
 pub async fn connect(resolved: ResolvedHost) -> Result<SshConnection> {
     let config = Arc::new(client::Config {
@@ -509,53 +610,75 @@ pub async fn connect(resolved: ResolvedHost) -> Result<SshConnection> {
     let setup_timeout = clamp_timeout(resolved.connect_timeout.unwrap_or(SSH_SETUP_TIMEOUT));
     let setup_secs = setup_timeout.as_secs();
     // Set by both transport branches; the setup budget starts once the
-    // transport exists, because the TCP connect carries its own timeout.
+    // transport exists, because the connect carries its own timeout.
     let setup_deadline: Instant;
 
     let mut proxy_child = None;
-    let mut handle = if let Some(pc) = resolved.proxy_command.as_deref() {
-        let cmd = expand_proxy_command(pc, &resolved.hostname, resolved.port, &resolved.user);
-        let (stream, mut child) =
-            spawn_proxy(&cmd).map_err(|e| Error::Connect(format!("proxycommand {cmd:?}: {e}")))?;
-        setup_deadline = Instant::now() + setup_timeout;
-        match tokio::time::timeout_at(
-            setup_deadline,
-            client::connect_stream(config, stream, handler),
-        )
-        .await
-        {
-            Ok(Ok(h)) => {
-                // The connection owns the child from here on.
-                proxy_child = Some(child);
-                h
-            },
-            Ok(Err(e)) => return Err(map_connect_err(e)),
-            Err(_) => {
-                // The child's pipes are the transport; kill it now instead
-                // of relying on kill_on_drop along the error return.
-                let _ = child.start_kill();
-                return Err(Error::Connect(format!(
-                    "ssh handshake via proxycommand {cmd:?} timed out after {setup_secs}s"
-                )));
-            },
-        }
-    } else {
-        let addr = (resolved.hostname.as_str(), resolved.port);
-        // ssh config ConnectTimeout when set, otherwise a library default.
-        let timeout = clamp_timeout(resolved.connect_timeout.unwrap_or(TCP_CONNECT_TIMEOUT));
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+    let mut handle = match &resolved.proxy {
+        Proxy::Direct => {
+            let addr = (resolved.hostname.as_str(), resolved.port);
+            // ssh config ConnectTimeout when set, otherwise a library default.
+            let timeout = clamp_timeout(resolved.connect_timeout.unwrap_or(TCP_CONNECT_TIMEOUT));
+            let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+                .await
+                .map_err(|_| Error::Connect(format!("connect to {addr:?} timed out")))?
+                .map_err(|e| Error::Connect(format!("connect to {addr:?}: {e}")))?;
+            setup_deadline = Instant::now() + setup_timeout;
+            tokio::time::timeout_at(setup_deadline, client::connect_stream(config, tcp, handler))
+                .await
+                .map_err(|_| {
+                    Error::Connect(format!(
+                        "ssh handshake with {addr:?} timed out after {setup_secs}s"
+                    ))
+                })?
+                .map_err(map_connect_err)?
+        },
+        route => {
+            let invocation = match route {
+                Proxy::Command(template) => ProxyInvocation::Shell(expand_proxy_command(
+                    template,
+                    &resolved.hostname,
+                    resolved.port,
+                    &resolved.user,
+                )),
+                Proxy::Jump(jump) => ProxyInvocation::Argv(
+                    proxy_jump_argv(jump, &resolved.hostname, resolved.port, &resolved.user)
+                        .map_err(|reason| {
+                            Error::Connect(format!("proxyjump {jump:?}: {reason}"))
+                        })?,
+                ),
+                Proxy::Direct => unreachable!("direct route handled above"),
+            };
+            let cmd = invocation.describe();
+            let (stream, mut child, tail) = spawn_proxy(invocation)
+                .map_err(|e| Error::Connect(format!("proxycommand {cmd}: spawn failed: {e}")))?;
+            setup_deadline = Instant::now() + setup_timeout;
+            match tokio::time::timeout_at(
+                setup_deadline,
+                client::connect_stream(config, stream, handler),
+            )
             .await
-            .map_err(|_| Error::Connect(format!("connect to {addr:?} timed out")))?
-            .map_err(|e| Error::Connect(format!("connect to {addr:?}: {e}")))?;
-        setup_deadline = Instant::now() + setup_timeout;
-        tokio::time::timeout_at(setup_deadline, client::connect_stream(config, tcp, handler))
-            .await
-            .map_err(|_| {
-                Error::Connect(format!(
-                    "ssh handshake with {addr:?} timed out after {setup_secs}s"
-                ))
-            })?
-            .map_err(map_connect_err)?
+            {
+                Ok(Ok(h)) => {
+                    // The connection owns the child from here on.
+                    proxy_child = Some(child);
+                    h
+                },
+                Ok(Err(e)) => {
+                    return Err(with_proxy_context(map_connect_err(e), &cmd, &tail));
+                },
+                Err(_) => {
+                    // The child's pipes are the transport; kill and reap it
+                    // now instead of relying on kill_on_drop along the error
+                    // return.
+                    let _ = child.kill().await;
+                    return Err(Error::Connect(format!(
+                        "ssh handshake via proxycommand {cmd} timed out after {setup_secs}s{}",
+                        proxy_stderr_note(&tail)
+                    )));
+                },
+            }
+        },
     };
 
     // Handshake and authentication share one deadline, so a slow handshake
@@ -578,7 +701,7 @@ pub async fn connect(resolved: ResolvedHost) -> Result<SshConnection> {
     })
 }
 
-/// Duplex over a ProxyCommand child's pipes.
+/// Duplex over a proxy child's pipes.
 type ProxyStream = tokio::io::Join<ChildStdout, ChildStdin>;
 
 /// Suppresses console allocation for child processes: the resident daemon runs
@@ -587,30 +710,100 @@ type ProxyStream = tokio::io::Join<ChildStdout, ChildStdin>;
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Spawn a ProxyCommand, wiring its stdout->russh read side and stdin->write side.
-fn spawn_proxy(cmd: &str) -> std::io::Result<(ProxyStream, Child)> {
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(cmd);
-        #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(cmd);
-        c
+/// Spawn a proxy child, wiring its stdout->russh read side and stdin->write
+/// side, and draining its stderr into a bounded tail buffer.
+fn spawn_proxy(invocation: ProxyInvocation) -> std::io::Result<(ProxyStream, Child, StderrTail)> {
+    let mut command = match invocation {
+        ProxyInvocation::Argv(mut argv) => {
+            if argv.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "empty proxy argv",
+                ));
+            }
+            let program = argv.remove(0);
+            let mut c = Command::new(program);
+            c.args(argv);
+            c
+        },
+        ProxyInvocation::Shell(cmd) => {
+            if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(cmd);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(cmd);
+                c
+            }
+        },
     };
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        // Piped so the child can never block on a full stderr pipe and its
+        // diagnostics reach connect errors.
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     // Taken handles keep the pipes open; they are the russh transport.
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    spawn_stderr_tail(stderr, Arc::clone(&tail));
     let stream = tokio::io::join(stdout, stdin);
-    Ok((stream, child))
+    Ok((stream, child, tail))
+}
+
+/// Drain a proxy child's stderr into a bounded tail buffer in the background.
+fn spawn_stderr_tail(mut stderr: ChildStderr, tail: StderrTail) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    let mut t = tail.lock().expect("proxy stderr lock");
+                    t.extend_from_slice(&buf[..n]);
+                    // Keep only the most recent bytes; older output is the
+                    // less useful head of a long banner.
+                    if t.len() > PROXY_STDERR_TAIL {
+                        let excess = t.len() - PROXY_STDERR_TAIL;
+                        t.drain(..excess);
+                    }
+                },
+            }
+        }
+    });
+}
+
+/// Captured stderr tail as lossy UTF-8 text.
+fn proxy_stderr(tail: &StderrTail) -> String {
+    let bytes = tail.lock().expect("proxy stderr lock");
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+/// `; stderr: ...` suffix for proxy failure messages; empty without output.
+fn proxy_stderr_note(tail: &StderrTail) -> String {
+    let text = proxy_stderr(tail);
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("; stderr: {text}")
+    }
+}
+
+/// Attach the proxy command text and stderr tail to a transport failure.
+fn with_proxy_context(err: Error, cmd: &str, tail: &StderrTail) -> Error {
+    let suffix = format!(" (proxycommand {cmd}{})", proxy_stderr_note(tail));
+    match err {
+        Error::Connect(msg) => Error::Connect(format!("{msg}{suffix}")),
+        Error::HostKey(msg) => Error::HostKey(format!("{msg}{suffix}")),
+        other => other,
+    }
 }
 
 /// Servers count every authentication request (including the unsigned
@@ -678,49 +871,64 @@ enum RsaHashPlan {
     Downgrade,
 }
 
-async fn authenticate(handle: &mut SshHandle, resolved: &ResolvedHost) -> Result<()> {
-    let user = resolved.user.clone();
-    let mut attempts: Vec<String> = Vec::new();
-    let mut budget = PublickeyBudget::new();
-
-    // 1. ssh-agent: a large keyring must not exhaust the server's auth
-    // budget before the identity files get their turn.
-    if let Ok(mut agent) = connect_agent().await
-        && let Ok(identities) = agent.request_identities().await
-    {
-        for identity in identities {
-            if budget.exhausted() {
-                break;
-            }
-            let pubkey = identity.public_key().into_owned();
-            let result = handle
-                .authenticate_publickey_with(&user, pubkey, None, &mut agent)
-                .await;
-            if budget.record(result) == AuthAttempt::Success {
-                return Ok(());
+/// Load identity files off the async worker. Missing or unreadable files are
+/// skipped like ssh does; encrypted keys are reported because sp does not
+/// prompt for passphrases.
+async fn load_identity_keys(
+    paths: &[PathBuf],
+) -> Result<(Vec<(PathBuf, Arc<keys::PrivateKey>)>, Vec<String>)> {
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut loaded = Vec::new();
+        let mut notes = Vec::new();
+        for path in paths {
+            match keys::load_secret_key(&path, None) {
+                Ok(k) => loaded.push((path, Arc::new(k))),
+                Err(keys::Error::KeyIsEncrypted) => {
+                    notes.push(format!(
+                        "{}: encrypted, add it to ssh-agent",
+                        path.display()
+                    ));
+                },
+                Err(_) => {},
             }
         }
-    }
+        (loaded, notes)
+    })
+    .await
+    .map_err(|e| Error::Auth(format!("load identity files: {e}")))
+}
 
-    // 2. identity files
+async fn authenticate(handle: &mut SshHandle, resolved: &ResolvedHost) -> Result<()> {
+    let user = resolved.user.clone();
+    let (identity_keys, mut attempts) = load_identity_keys(&resolved.identity_files).await?;
+    let mut budget = PublickeyBudget::new();
+
+    // `IdentitiesOnly yes` and `IdentityAgent none` both keep the agent out
+    // of the attempt budget.
+    let mut agent = if resolved.identities_only {
+        None
+    } else {
+        connect_agent(&resolved.identity_agent).await
+    };
+
+    // Identity files go first and keep half the attempt budget while an agent
+    // is available: a keyring full of unrelated agent keys must not starve the
+    // configured keys, and the agent still keeps a reserved share.
+    let identity_cap = if agent.is_some() {
+        MAX_PUBLICKEY_ATTEMPTS / 2
+    } else {
+        MAX_PUBLICKEY_ATTEMPTS
+    };
+    let identity_start = budget.attempts;
+
     // Queried once, at the first RSA identity: the server's advertised
     // RSA hash algorithm, when it sends the server-sig-algs extension.
     let mut rsa_plan: Option<RsaHashPlan> = None;
-    for path in &resolved.identity_files {
-        if budget.exhausted() {
+    for (path, key) in &identity_keys {
+        if budget.exhausted() || budget.attempts - identity_start >= identity_cap {
             break;
         }
-        let key = match keys::load_secret_key(path, None) {
-            Ok(k) => Arc::new(k),
-            Err(keys::Error::KeyIsEncrypted) => {
-                attempts.push(format!(
-                    "{}: encrypted, add it to ssh-agent",
-                    path.display()
-                ));
-                continue;
-            },
-            Err(_) => continue, // missing/unreadable is normal, ssh skips too
-        };
         let hashes: &[Option<HashAlg>] = if key.algorithm().is_rsa() {
             if rsa_plan.is_none() {
                 // `Ok(Some(alg))`: the server advertised its algorithms.
@@ -743,7 +951,7 @@ async fn authenticate(handle: &mut SshHandle, resolved: &ResolvedHost) -> Result
             if budget.exhausted() {
                 break;
             }
-            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::clone(&key), *hash);
+            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::clone(key), *hash);
             let result = handle.authenticate_publickey(&user, key_with_hash).await;
             match budget.record(result) {
                 AuthAttempt::Success => return Ok(()),
@@ -757,6 +965,39 @@ async fn authenticate(handle: &mut SshHandle, resolved: &ResolvedHost) -> Result
         }
     }
 
+    // Agent keys use whatever budget is left.
+    if let Some(agent_client) = agent.as_mut() {
+        match agent_client.request_identities().await {
+            Ok(identities) if identities.is_empty() => {
+                attempts.push("ssh-agent has no identities".into());
+            },
+            Ok(identities) => {
+                let mut tried = 0usize;
+                for identity in identities {
+                    if budget.exhausted() {
+                        break;
+                    }
+                    tried += 1;
+                    let pubkey = identity.public_key().into_owned();
+                    let result = handle
+                        .authenticate_publickey_with(&user, pubkey, None, agent_client)
+                        .await;
+                    if budget.record(result) == AuthAttempt::Success {
+                        return Ok(());
+                    }
+                }
+                attempts.push(format!("ssh-agent keys rejected: {tried}"));
+            },
+            Err(e) => attempts.push(format!("ssh-agent request identities failed: {e}")),
+        }
+    } else if resolved.identities_only {
+        attempts.push("ssh-agent skipped (IdentitiesOnly yes)".into());
+    } else if resolved.identity_agent == IdentityAgent::Disabled {
+        attempts.push("ssh-agent disabled (IdentityAgent none)".into());
+    } else {
+        attempts.push("ssh-agent not reachable".into());
+    }
+
     if !budget.offered {
         attempts.push("server stopped offering publickey authentication".into());
     }
@@ -767,27 +1008,46 @@ async fn authenticate(handle: &mut SshHandle, resolved: &ResolvedHost) -> Result
     }
 
     Err(Error::Auth(format!(
-        "no auth method succeeded for {}@{}; agent tried, keys: {}",
+        "no auth method succeeded for {}@{}: {}",
         resolved.user,
         resolved.hostname,
         if attempts.is_empty() {
-            "none usable".to_string()
+            "no usable keys".to_string()
         } else {
             attempts.join("; ")
         }
     )))
 }
 
-/// Connect to the ssh-agent; Windows uses the OpenSSH named pipe, others $SSH_AUTH_SOCK.
+/// Connect to the ssh-agent.
+///
+/// Windows: the configured pipe, else `SSH_AUTH_SOCK` when set, else the
+/// default OpenSSH named pipe. Unix: the configured socket, else
+/// `SSH_AUTH_SOCK`.
 #[cfg(windows)]
-async fn connect_agent()
--> std::result::Result<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>, keys::Error> {
-    AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
+async fn connect_agent(
+    agent: &IdentityAgent,
+) -> Option<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>> {
+    let path = match agent {
+        IdentityAgent::Disabled => return None,
+        IdentityAgent::Path(p) => p.clone(),
+        IdentityAgent::Default => std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .map_or_else(
+                || PathBuf::from(r"\\.\pipe\openssh-ssh-agent"),
+                PathBuf::from,
+            ),
+    };
+    AgentClient::connect_named_pipe(&path).await.ok()
 }
 
 #[cfg(unix)]
-async fn connect_agent() -> std::result::Result<AgentClient<tokio::net::UnixStream>, keys::Error> {
-    AgentClient::connect_env().await
+async fn connect_agent(agent: &IdentityAgent) -> Option<AgentClient<tokio::net::UnixStream>> {
+    match agent {
+        IdentityAgent::Disabled => None,
+        IdentityAgent::Path(path) => AgentClient::connect_uds(path).await.ok(),
+        IdentityAgent::Default => AgentClient::connect_env().await.ok(),
+    }
 }
 
 #[cfg(test)]
@@ -892,12 +1152,85 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_known_hosts_reports_io_cause() {
+        let (k1, _k2, _ke) = test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        // Reading a directory fails with an IO error other than NotFound.
+        match check_known_host_file(dir.path(), "h", 22, &k1, false) {
+            KnownHostCheck::Unreadable { detail } => assert_ne!(detail, ""),
+            other => panic!("expected unreadable, got {other:?}"),
+        }
+        // A missing file is simply absent, not unreadable.
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            check_known_host_file(&missing, "h", 22, &k1, false),
+            KnownHostCheck::Absent
+        ));
+    }
+
+    #[test]
+    fn unreadable_file_is_reported_in_rejection() {
+        let files = [Path::new("/a")];
+        match decide_host_key("h:22", "h", true, &files, |_| KnownHostCheck::Unreadable {
+            detail: "permission denied".into(),
+        }) {
+            HostKeyDecision::Reject(reason) => {
+                assert!(reason.contains("no readable known_hosts file"));
+                assert!(reason.contains("permission denied"));
+                assert!(!reason.contains("`ssh h true`"));
+            },
+            HostKeyDecision::Accept => panic!("strict mode must reject"),
+        }
+        // A readable file that lacks the host keeps the guidance and mentions
+        // the unreadable sibling.
+        let files = [Path::new("/a"), Path::new("/b")];
+        let mut calls = 0;
+        match decide_host_key("h:22", "h", true, &files, |path| {
+            calls += 1;
+            if path == Path::new("/a") {
+                KnownHostCheck::Unreadable {
+                    detail: "denied".into(),
+                }
+            } else {
+                KnownHostCheck::Absent
+            }
+        }) {
+            HostKeyDecision::Reject(reason) => {
+                assert!(reason.contains("/b"));
+                assert!(reason.contains("denied"));
+                assert!(reason.contains("`ssh h true`"));
+            },
+            HostKeyDecision::Accept => panic!("strict mode must reject"),
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn check_file_matches_plain_entry_and_absent_skips_fallback() {
+        let (k1, _k2, _ke) = test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, format!("h ssh-ed25519 {K1_B64}\n")).unwrap();
+        assert!(matches!(
+            check_known_host_file(&path, "h", 22, &k1, false),
+            KnownHostCheck::Matched
+        ));
+        // No `|1|` line in the file, so the hashed fallback is not consulted.
+        assert!(matches!(
+            check_known_host_file(&path, "other", 22, &k1, false),
+            KnownHostCheck::Absent
+        ));
+    }
+
+    #[test]
     fn glob_match_pattern() {
         assert!(match_pattern("host.example.com", "host.example.com"));
         assert!(match_pattern("host.example.com", "*.example.com"));
         assert!(match_pattern("host.example.com", "host.*"));
         assert!(match_pattern("host.example.com", "h???.example.com"));
         assert!(match_pattern("host", "*"));
+        // Case-insensitive on both sides.
+        assert!(match_pattern("Host.EXAMPLE.com", "*.example.COM"));
         assert!(match_pattern("", "*"));
         assert!(match_pattern("", ""));
         assert!(!match_pattern("host.example.com", "*.example.org"));

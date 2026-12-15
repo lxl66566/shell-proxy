@@ -142,25 +142,49 @@ pub fn load_config() -> Result<Config> {
     toml::from_str(&text).map_err(|e| Error::Config(format!("parse {}: {e}", path.display())))
 }
 
+/// Why `host` is not a usable host argument, if it is not: empty, containing
+/// whitespace or control characters, or starting with `-` (which ssh would
+/// parse as an option instead of a host).
+pub(crate) fn invalid_host_reason(host: &str) -> Option<&'static str> {
+    if host.is_empty() {
+        Some("host must not be empty")
+    } else if host.starts_with('-') {
+        Some("host must not start with '-'")
+    } else if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Some("host must not contain whitespace or control characters")
+    } else {
+        None
+    }
+}
+
+fn checked_host(source: &str, host: String) -> Result<String> {
+    match invalid_host_reason(&host) {
+        Some(reason) => Err(Error::Config(format!("{source}: {reason} ({host:?})"))),
+        None => Ok(host),
+    }
+}
+
 /// Resolve the effective host: CLI arg > env > config file.
+///
+/// Every source is validated the same way; a value present but malformed is
+/// an error rather than a silent fallback to a lower-precedence source.
 pub fn resolve_host(cli: Option<&str>) -> Result<String> {
     if let Some(h) = cli {
-        return Ok(h.to_owned());
+        return checked_host("--host", h.to_owned());
     }
     if let Ok(h) = std::env::var(ENV_HOST)
         && !h.is_empty()
     {
-        return Ok(h);
+        return checked_host(ENV_HOST, h);
     }
-    load_config()?
-        .host
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "no host configured; pass --host, set {ENV_HOST}, or set `host` in {}",
-                app_dir().join("config.toml").display()
-            ))
-        })
+    let config_host = load_config()?.host;
+    match config_host {
+        Some(h) => checked_host("config.toml host", h),
+        None => Err(Error::Config(format!(
+            "no host configured; pass --host, set {ENV_HOST}, or set `host` in {}",
+            app_dir().join("config.toml").display()
+        ))),
+    }
 }
 
 /// Resolve the effective session: CLI/tool arg > env > default.
@@ -298,6 +322,41 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
             None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
         }
+    }
+
+    #[test]
+    fn resolve_host_rejects_invalid_values_from_every_source() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let invalid = ["", "   ", "-oProxyCommand=x", "a b", "a\nb"];
+        for h in invalid {
+            assert!(resolve_host(Some(h)).is_err(), "cli {h:?} must be rejected");
+        }
+        // SAFETY: serialized against every other env-mutating test
+        unsafe { std::env::set_var(ENV_HOST, "-bad") };
+        assert!(resolve_host(None).is_err());
+        unsafe { std::env::set_var(ENV_HOST, "  ") };
+        assert!(resolve_host(None).is_err());
+        unsafe { std::env::remove_var(ENV_HOST) };
+        // The config-file source gets the same validation.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("shell-proxy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "host = \"\"\n").unwrap();
+        let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        // SAFETY: serialized against every other env-mutating test
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", tmp.path()) };
+        assert!(resolve_host(None).is_err());
+        std::fs::write(dir.join("config.toml"), "host = \"-bad\"\n").unwrap();
+        assert!(resolve_host(None).is_err());
+        match old_xdg {
+            Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        // A syntactically valid value passes through unchanged.
+        assert_eq!(resolve_host(Some("ls")).unwrap(), "ls");
+        assert_eq!(resolve_host(Some("user@host")).unwrap(), "user@host");
     }
 
     #[test]
