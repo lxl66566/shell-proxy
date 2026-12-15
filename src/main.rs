@@ -1,10 +1,10 @@
 //! `sp` - run local commands on a remote Linux host with persistent shell state.
 
-use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use shell_proxy::{
-    Error, check_timeout_ms,
+    Error,
     client::{self, RunIo, is_bare_word},
     config, console,
     proto::{self, ExecRequest, Signal},
@@ -85,6 +85,7 @@ enum Sub {
 }
 
 fn main() -> ExitCode {
+    install_cli_logger();
     let cli = Cli::parse();
     // The piped-stdin script is read before the runtime exists: a blocking
     // read inside async code would park a tokio worker thread until stdin
@@ -108,6 +109,26 @@ fn main() -> ExitCode {
     let code = rt.block_on(async_main(cli, stdin_script));
     rt.shutdown_background();
     code
+}
+
+/// Install a stderr-only logger for the non-daemon CLI paths before anything
+/// can log. spdlog's default logger writes Info+ to stdout, which would corrupt
+/// the MCP stdio protocol; `daemon::run` replaces this logger with its rotating
+/// file logger.
+fn install_cli_logger() {
+    use spdlog::{Level, LevelFilter, Logger, sink::StdStreamSink};
+
+    let Ok(sink) = StdStreamSink::builder().stderr().build() else {
+        return;
+    };
+    let Ok(logger) = Logger::builder()
+        .sink(Arc::new(sink))
+        .level_filter(LevelFilter::MoreSevereEqual(Level::Warn))
+        .build()
+    else {
+        return;
+    };
+    spdlog::set_default_logger(Arc::new(logger));
 }
 
 /// Read the piped-stdin script candidate. Only the plain exec path (no
@@ -179,6 +200,42 @@ fn resolve_target(cli: &Cli) -> Option<(String, String)> {
     Some((host, session.as_str().to_owned()))
 }
 
+/// Resolved target and timeout shared by the exec-like subcommands.
+struct ExecTarget {
+    host: String,
+    session: String,
+    timeout_ms: Option<u64>,
+}
+
+/// Resolve target and effective timeout; prints the error and returns `None`.
+fn resolve_exec_target(cli: &Cli) -> Option<ExecTarget> {
+    let (host, session) = resolve_target(cli)?;
+    let timeout_ms = match effective_timeout_ms(cli) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("sp: {e}");
+            return None;
+        },
+    };
+    Some(ExecTarget {
+        host,
+        session,
+        timeout_ms,
+    })
+}
+
+/// Run IO over the process' stderr with the given stdin and stdout.
+fn stdio_io(
+    stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+) -> RunIo<'static> {
+    RunIo {
+        stdin,
+        stdout,
+        stderr: Box::new(tokio::io::stderr()),
+    }
+}
+
 /// clap value parser: reject invalid session names at argument-parsing time.
 fn parse_session(s: &str) -> Result<String, String> {
     SessionId::parse(s)
@@ -190,8 +247,21 @@ fn parse_session(s: &str) -> Result<String, String> {
 /// they never reach the daemon's deadline arithmetic.
 fn parse_timeout_secs(s: &str) -> Result<u64, String> {
     let secs = s.parse::<u64>().map_err(|e| e.to_string())?;
-    check_timeout_ms(secs.saturating_mul(1000))?;
+    timeout_secs_to_ms(secs)?;
     Ok(secs)
+}
+
+/// Convert seconds to milliseconds within [`shell_proxy::MAX_TIMEOUT_MS`],
+/// naming the user-supplied seconds on overflow or an oversized value.
+fn timeout_secs_to_ms(secs: u64) -> Result<u64, String> {
+    secs.checked_mul(1000)
+        .filter(|ms| *ms <= shell_proxy::MAX_TIMEOUT_MS)
+        .ok_or_else(|| {
+            format!(
+                "timeout of {secs}s exceeds the maximum of {}s (24 h)",
+                shell_proxy::MAX_TIMEOUT_MS / 1000
+            )
+        })
 }
 
 /// Effective command timeout in ms: an explicit `--timeout` wins, otherwise
@@ -202,11 +272,15 @@ fn effective_timeout_ms(cli: &Cli) -> shell_proxy::Result<Option<u64>> {
         secs
     } else {
         let secs = config::load_config()?.default_timeout_secs;
-        check_timeout_ms(secs.saturating_mul(1000))
+        timeout_secs_to_ms(secs)
             .map_err(|e| Error::Config(format!("default_timeout_secs: {e}")))?;
         secs
     };
-    Ok((secs > 0).then(|| secs.saturating_mul(1000)))
+    if secs == 0 {
+        return Ok(None);
+    }
+    let ms = timeout_secs_to_ms(secs).map_err(|e| Error::Config(format!("--timeout: {e}")))?;
+    Ok(Some(ms))
 }
 
 async fn run_command(cli: Cli, stdin_script: Option<String>) -> ExitCode {
@@ -224,7 +298,8 @@ async fn run_command(cli: Cli, stdin_script: Option<String>) -> ExitCode {
     let (command, args) = match build_command(&cli, &words, stdin_script) {
         Ok(Some(x)) => x,
         Ok(None) => {
-            Cli::command().print_help().expect("print help");
+            // A closed stdout (`sp | head -0`) must not panic.
+            let _ = Cli::command().print_help();
             return ExitCode::from(2);
         },
         Err(e) => {
@@ -233,25 +308,17 @@ async fn run_command(cli: Cli, stdin_script: Option<String>) -> ExitCode {
         },
     };
 
-    let Some((host, session)) = resolve_target(&cli) else {
+    let Some(target) = resolve_exec_target(&cli) else {
         return ExitCode::from(EXIT_INTERNAL);
     };
 
-    let timeout = match effective_timeout_ms(&cli) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("sp: {e}");
-            return ExitCode::from(EXIT_INTERNAL);
-        },
-    };
-
     let req = ExecRequest {
-        host,
+        host: target.host,
         command,
         args,
         cwd: cli.cwd,
-        timeout_ms: timeout,
-        session: Some(session),
+        timeout_ms: target.timeout_ms,
+        session: Some(target.session),
     };
 
     // A terminal stdin is not forwarded (no TUI support): typing would compete
@@ -262,18 +329,12 @@ async fn run_command(cli: Cli, stdin_script: Option<String>) -> ExitCode {
     } else {
         Box::new(tokio::io::stdin())
     };
-
-    let io = RunIo {
-        stdin,
-        stdout: Box::new(tokio::io::stdout()),
-        stderr: Box::new(tokio::io::stderr()),
-    };
-    exec_with_console(req, io).await
+    exec_with_console(req, stdio_io(stdin, Box::new(tokio::io::stdout()))).await
 }
 
 /// `sp push`: stream a local file (or stdin) into a remote path.
 async fn run_push(cli: &Cli, local: &std::path::Path, remote: &str) -> ExitCode {
-    let Some((host, session)) = resolve_target(cli) else {
+    let Some(target) = resolve_exec_target(cli) else {
         return ExitCode::from(EXIT_INTERNAL);
     };
     let stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin> = if local.as_os_str() == "-" {
@@ -291,25 +352,19 @@ async fn run_push(cli: &Cli, local: &std::path::Path, remote: &str) -> ExitCode 
             },
         }
     };
-    let io = RunIo {
-        stdin,
-        stdout: Box::new(tokio::io::stdout()),
-        stderr: Box::new(tokio::io::stderr()),
-    };
-    let timeout = match effective_timeout_ms(cli) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("sp: {e}");
-            return ExitCode::from(EXIT_INTERNAL);
-        },
-    };
-    let req = client::upload_request(host, session, remote, cli.cwd.clone(), timeout);
-    exec_with_console(req, io).await
+    let req = client::upload_request(
+        target.host,
+        target.session,
+        remote,
+        cli.cwd.clone(),
+        target.timeout_ms,
+    );
+    exec_with_console(req, stdio_io(stdin, Box::new(tokio::io::stdout()))).await
 }
 
 /// `sp pull`: stream a remote file to a local path (or stdout).
 async fn run_pull(cli: &Cli, remote: &str, local: &std::path::Path) -> ExitCode {
-    let Some((host, session)) = resolve_target(cli) else {
+    let Some(target) = resolve_exec_target(cli) else {
         return ExitCode::from(EXIT_INTERNAL);
     };
     let stdout: Box<dyn tokio::io::AsyncWrite + Send + Unpin> = if local.as_os_str() == "-" {
@@ -323,19 +378,14 @@ async fn run_pull(cli: &Cli, remote: &str, local: &std::path::Path) -> ExitCode 
             },
         }
     };
-    let io = RunIo {
-        stdin: Box::new(tokio::io::empty()),
-        stdout,
-        stderr: Box::new(tokio::io::stderr()),
-    };
-    let timeout = match effective_timeout_ms(cli) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("sp: {e}");
-            return ExitCode::from(EXIT_INTERNAL);
-        },
-    };
-    let req = client::download_request(host, session, remote, cli.cwd.clone(), timeout);
+    let req = client::download_request(
+        target.host,
+        target.session,
+        remote,
+        cli.cwd.clone(),
+        target.timeout_ms,
+    );
+    let io = stdio_io(Box::new(tokio::io::empty()), stdout);
     exec_with_console(req, io).await
 }
 
@@ -380,11 +430,7 @@ async fn run_doctor(cli: &Cli) -> ExitCode {
         timeout_ms: Some(DOCTOR_TIMEOUT_MS),
         session: Some(session),
     };
-    let io = RunIo {
-        stdin: Box::new(tokio::io::empty()),
-        stdout: Box::new(tokio::io::stdout()),
-        stderr: Box::new(tokio::io::stderr()),
-    };
+    let io = stdio_io(Box::new(tokio::io::empty()), Box::new(tokio::io::stdout()));
     exec_with_console(req, io).await
 }
 
@@ -464,6 +510,8 @@ fn join_command(args: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::join_command;
 
     #[test]
@@ -488,5 +536,28 @@ mod tests {
             join_command(&["echo".into(), "it's".into()]),
             "echo 'it'\\''s'"
         );
+    }
+
+    #[test]
+    fn parse_rejects_oversized_timeout_with_the_user_value() {
+        let err = super::parse_timeout_secs("99999999999999999").unwrap_err();
+        assert!(err.contains("timeout of 99999999999999999s"), "{err}");
+        assert!(err.contains("exceeds the maximum"), "{err}");
+        assert!(super::parse_timeout_secs("0").is_ok());
+        assert!(super::parse_timeout_secs("86400").is_ok());
+        let over = (shell_proxy::MAX_TIMEOUT_MS / 1000 + 1).to_string();
+        let err = super::parse_timeout_secs(&over).unwrap_err();
+        assert!(err.contains(&format!("timeout of {over}s")), "{err}");
+    }
+
+    #[test]
+    fn double_dash_escapes_subcommand_names() {
+        // A remote command named like a subcommand must be runnable.
+        let cli = super::Cli::try_parse_from(["sp", "--", "status"]).expect("parse");
+        assert!(
+            cli.sub.is_none(),
+            "escaped name must not bind the subcommand"
+        );
+        assert_eq!(cli.cmd, vec![std::ffi::OsString::from("status")]);
     }
 }

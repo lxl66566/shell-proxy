@@ -2,6 +2,7 @@
 //! command and pump stdin/stdout/stderr/signals.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
@@ -17,7 +18,8 @@ use crate::{
     config,
     error::{Error, Result},
     proto::{
-        EventFrame, ExecFrame, ExecRequest, ExitReport, Signal, read_event_frame, write_exec_frame,
+        EventDecoder, EventFrame, ExecFrame, ExecRequest, ExitReport, Signal, read_event_frame,
+        write_exec_frame,
     },
     transport::IpcStream,
 };
@@ -27,24 +29,17 @@ use crate::{
 /// reports it before a human can press twice.
 const FORCE_EXIT_WINDOW: Duration = Duration::from_secs(1);
 
+/// Exit code for a broken local output pipe (128 + SIGPIPE).
+const BROKEN_PIPE_EXIT_CODE: i32 = 141;
+
 /// Connect to the daemon, spawning it if it is not running yet.
+///
+/// Stale socket probing and removal belong to `transport::bind`; doing it
+/// here would race with a daemon that just bound the same path.
 pub async fn connect_or_spawn() -> Result<IpcStream> {
     let path = config::sock_path();
     if let Ok(s) = IpcStream::connect(&path).await {
         return Ok(s);
-    }
-    #[cfg(unix)]
-    if path.starts_with('/') {
-        // Only a refused connection proves the socket file is stale (bound
-        // once, no listener anymore); removing it on any other error could
-        // race with a live daemon that just bound its socket.
-        match IpcStream::connect(&path).await {
-            Ok(s) => return Ok(s),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                let _ = std::fs::remove_file(&path);
-            },
-            Err(_) => {},
-        }
     }
     spawn_daemon()?;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -76,20 +71,30 @@ fn daemon_exe() -> Result<PathBuf> {
 
 /// Spawn the daemon detached; see the Windows notes on the `cfg(windows)`
 /// twin. On unix the daemon gets its own process group so terminal Ctrl+C
-/// does not hit it.
+/// does not hit it, and a reaper thread collects the child when it exits so a
+/// long-lived parent (`sp mcp`) does not accumulate zombies.
 #[cfg(unix)]
 pub fn spawn_daemon() -> Result<()> {
-    // tokio::process::Command has its own inherent process_group on unix.
+    use std::os::unix::process::CommandExt;
+
     let exe = daemon_exe()?;
-    let mut cmd = tokio::process::Command::new(&exe);
+    let mut cmd = std::process::Command::new(&exe);
     cmd.arg("daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // Own process group: terminal Ctrl+C must not hit the daemon.
     cmd.process_group(0);
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| Error::Daemon(format!("spawn daemon {}: {e}", exe.display())))?;
+    // The daemon normally outlives the client; the reaper thread parks on
+    // wait() for the daemon's lifetime.
+    let _ = std::thread::Builder::new()
+        .name("sp-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -161,8 +166,10 @@ pub async fn ping() -> Result<u32> {
     match tokio::time::timeout(Duration::from_secs(3), read_event_frame(&mut stream)).await {
         Ok(Ok(Some(EventFrame::Pong(p)))) => Ok(p.pid),
         Ok(Ok(other)) => Err(Error::Protocol(format!("unexpected reply: {other:?}"))),
-        Ok(Err(e)) => Err(Error::Ipc(e.to_string())),
-        Err(_) => Err(Error::Ipc("ping timed out".into())),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(Error::Daemon(format!(
+            "no ping reply from {path} within 3s"
+        ))),
     }
 }
 
@@ -195,11 +202,140 @@ impl From<ExitReport> for RunReport {
     }
 }
 
+/// Pending bytes of one unbuffered stream write. `write` is cancel-safe when
+/// used directly as a `select!` branch, so the loop applies each `Ok(n)`
+/// progress step itself; no byte is ever written twice or left half-sent.
+#[derive(Default)]
+struct WriteBuffer {
+    buf: Vec<u8>,
+    off: usize,
+}
+
+impl WriteBuffer {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn start(&mut self, bytes: Vec<u8>) {
+        debug_assert!(self.is_empty());
+        self.buf = bytes;
+        self.off = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.off == self.buf.len()
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buf[self.off..]
+    }
+
+    fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.buf.len() - self.off);
+        self.off += n;
+        if self.off == self.buf.len() {
+            self.buf.clear();
+            self.off = 0;
+        } else if self.off >= 64 * 1024 {
+            // Drop the consumed prefix so a stalled stream does not retain
+            // the already-written bytes.
+            self.buf.drain(..self.off);
+            self.off = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.off = 0;
+    }
+}
+
+/// Progress state of one local output stream (stdout or stderr).
+#[derive(Default)]
+struct SinkState {
+    buf: WriteBuffer,
+    /// The stream must be flushed before the next frame is handed to it.
+    flush_pending: bool,
+    /// A BrokenPipe was observed; further output is discarded.
+    broken: bool,
+}
+
+impl SinkState {
+    fn idle(&self) -> bool {
+        self.buf.is_empty() && !self.flush_pending
+    }
+
+    fn fail(&mut self) {
+        self.broken = true;
+        self.buf.reset();
+        self.flush_pending = false;
+    }
+}
+
+/// One cancel-safe progress step of a local output stream.
+enum SinkStep {
+    Flushed,
+    Wrote(usize),
+}
+
+/// Drive one sink step: the pending bytes if any, otherwise the flush that
+/// must complete before the next frame is handed to the stream.
+async fn step_sink(
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+    state: &mut SinkState,
+) -> std::io::Result<SinkStep> {
+    if state.buf.is_empty() {
+        sink.flush().await?;
+        Ok(SinkStep::Flushed)
+    } else {
+        Ok(SinkStep::Wrote(sink.write(state.buf.pending()).await?))
+    }
+}
+
+fn append_exec_frame<E: serde::Serialize>(
+    out: &mut WriteBuffer,
+    frame: &ExecFrame<E>,
+) -> Result<()> {
+    out.push(&sp_proto::encode_exec_frame(frame)?);
+    Ok(())
+}
+
+/// Close the remote stdin lane: pending bytes stay ordered and a single
+/// `StdinEof` frame is appended behind them.
+fn queue_stdin_eof(out: &mut WriteBuffer, stdin_open: &mut bool) -> Result<()> {
+    if *stdin_open {
+        *stdin_open = false;
+        append_exec_frame(out, &ExecFrame::<ExecRequest>::StdinEof)?;
+    }
+    Ok(())
+}
+
+/// The daemon's exit report adjusted for a local output pipe that broke while
+/// the command was still being drained: standard tools die of SIGPIPE (141)
+/// without printing an error.
+fn finish_report(report: ExitReport, broken_pipe: bool) -> RunReport {
+    if broken_pipe {
+        RunReport {
+            code: BROKEN_PIPE_EXIT_CODE,
+            cwd: report.cwd,
+            timed_out: false,
+            error: None,
+        }
+    } else {
+        RunReport::from(report)
+    }
+}
+
 /// Execute one request against the daemon, forwarding streams and signals.
 ///
 /// A dropped `signals` receiver disables forwarding. Returns after the
 /// daemon's exit frame; the connection is closed afterwards (one exec per
 /// connection, matching the daemon side).
+///
+/// The loop is a single `select!` of cancel-safe primitives: raw `read` /
+/// `write` progress steps, signal reception and sink flushing. A partial
+/// frame is never dropped (frames are decoded by [`EventDecoder`] outside
+/// the `select!`) and local writes never block signal handling.
 pub async fn run(
     req: ExecRequest,
     io: RunIo<'_>,
@@ -219,46 +355,172 @@ pub async fn run(
     let mut stderr = stderr;
     // Heap-allocated: a stack array here would make every caller's future
     // huge (clippy::large_futures).
-    let mut in_buf = vec![0u8; 64 * 1024];
+    let mut read_buf = vec![0u8; 64 * 1024];
+    let mut stdin_buf = vec![0u8; 64 * 1024];
+    let mut decoder = EventDecoder::new();
+    let mut pending: VecDeque<EventFrame> = VecDeque::new();
+
+    let mut to_daemon = WriteBuffer::default();
     let mut stdin_open = true;
+    let mut out_sink = SinkState::default();
+    let mut err_sink = SinkState::default();
     let mut signals_open = true;
     let mut last_int: Option<Instant> = None;
+    let mut report: Option<ExitReport> = None;
+    // Write failure towards the daemon: stop sending, but keep reading so a
+    // buffered exit frame can still be delivered.
+    let mut daemon_write_err: Option<Error> = None;
 
-    let report = loop {
+    let outcome: Result<RunReport> = loop {
+        // Dispatch decoded frames in arrival order. A data frame waits until
+        // its sink is idle, which keeps backpressure end to end.
+        while let Some(frame) = pending.front() {
+            match frame {
+                EventFrame::Pong(_) => {
+                    pending.pop_front();
+                },
+                EventFrame::Exit(_) => {
+                    let Some(EventFrame::Exit(rep)) = pending.pop_front() else {
+                        unreachable!("front matches Exit")
+                    };
+                    report = Some(rep);
+                    pending.clear();
+                    break;
+                },
+                EventFrame::Stdout(_) => {
+                    if out_sink.broken {
+                        pending.pop_front();
+                        continue;
+                    }
+                    if !out_sink.idle() {
+                        break;
+                    }
+                    let Some(EventFrame::Stdout(data)) = pending.pop_front() else {
+                        unreachable!("front matches Stdout")
+                    };
+                    out_sink.buf.start(data);
+                },
+                EventFrame::Stderr(_) => {
+                    if err_sink.broken {
+                        pending.pop_front();
+                        continue;
+                    }
+                    if !err_sink.idle() {
+                        break;
+                    }
+                    let Some(EventFrame::Stderr(data)) = pending.pop_front() else {
+                        unreachable!("front matches Stderr")
+                    };
+                    err_sink.buf.start(data);
+                },
+            }
+        }
+        if report.is_some() && out_sink.idle() && err_sink.idle() {
+            let rep = report.take().expect("checked above");
+            let broken = out_sink.broken || err_sink.broken;
+            break Ok(finish_report(rep, broken));
+        }
+
         tokio::select! {
-            n = stdin.read(&mut in_buf), if stdin_open => {
+            n = writer.write(to_daemon.pending()), if !to_daemon.is_empty() && report.is_none() => {
                 match n {
                     Ok(0) => {
-                        write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::StdinEof).await?;
+                        daemon_write_err.get_or_insert_with(|| {
+                            Error::Io(std::io::ErrorKind::WriteZero.into())
+                        });
+                        to_daemon.reset();
                         stdin_open = false;
                     }
-                    Ok(n) => {
-                        write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::StdinData(in_buf[..n].to_vec())).await?;
-                    }
-                    Err(_) => {
-                        // Unreadable stdin: tell the daemon it is done.
-                        let _ = write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::StdinEof).await;
+                    Ok(n) => to_daemon.advance(n),
+                    Err(e) => {
+                        daemon_write_err.get_or_insert(Error::Io(e));
+                        to_daemon.reset();
                         stdin_open = false;
                     }
                 }
             }
-            frame = read_event_frame(&mut reader) => {
-                match frame? {
-                    Some(EventFrame::Stdout(d)) => {
-                        stdout.write_all(&d).await?;
-                        stdout.flush().await?;
+            n = stdin.read(&mut stdin_buf), if stdin_open && to_daemon.is_empty() && report.is_none() => {
+                match n {
+                    Ok(0) => {
+                        if let Err(e) = queue_stdin_eof(&mut to_daemon, &mut stdin_open) {
+                            break Err(e);
+                        }
                     }
-                    Some(EventFrame::Stderr(d)) => {
-                        stderr.write_all(&d).await?;
-                        stderr.flush().await?;
+                    Ok(n) => {
+                        let frame = ExecFrame::<ExecRequest>::StdinData(stdin_buf[..n].to_vec());
+                        if let Err(e) = append_exec_frame(&mut to_daemon, &frame) {
+                            break Err(e);
+                        }
                     }
-                    Some(EventFrame::Exit(rep)) => break Ok(RunReport::from(rep)),
-                    Some(EventFrame::Pong(_)) => {}
-                    None => {
-                        break Err(Error::Daemon(
-                            "daemon closed the connection before exit".into(),
-                        ));
+                    Err(_) => {
+                        // Unreadable stdin: tell the daemon it is done.
+                        if let Err(e) = queue_stdin_eof(&mut to_daemon, &mut stdin_open) {
+                            break Err(e);
+                        }
                     }
+                }
+            }
+            n = reader.read(&mut read_buf),
+                if pending.is_empty()
+                    && out_sink.idle()
+                    && err_sink.idle()
+                    && report.is_none() =>
+            {
+                match n {
+                    Ok(0) => {
+                        break Err(daemon_write_err.take().unwrap_or_else(|| {
+                            Error::Daemon("daemon closed the connection before exit".into())
+                        }));
+                    }
+                    Ok(n) => {
+                        match decoder.push(&read_buf[..n]) {
+                            Ok(frames) => pending.extend(frames),
+                            Err(e) => break Err(e.into()),
+                        }
+                    }
+                    Err(e) => break Err(Error::Io(e)),
+                }
+            }
+            res = step_sink(&mut *stdout, &mut out_sink), if !out_sink.idle() => {
+                match res {
+                    Ok(SinkStep::Flushed) => out_sink.flush_pending = false,
+                    Ok(SinkStep::Wrote(0)) => {
+                        break Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    Ok(SinkStep::Wrote(n)) => {
+                        out_sink.buf.advance(n);
+                        if out_sink.buf.is_empty() {
+                            out_sink.flush_pending = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                        out_sink.fail();
+                        if let Err(e) = queue_stdin_eof(&mut to_daemon, &mut stdin_open) {
+                            break Err(e);
+                        }
+                    }
+                    Err(e) => break Err(Error::Io(e)),
+                }
+            }
+            res = step_sink(&mut *stderr, &mut err_sink), if !err_sink.idle() => {
+                match res {
+                    Ok(SinkStep::Flushed) => err_sink.flush_pending = false,
+                    Ok(SinkStep::Wrote(0)) => {
+                        break Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    Ok(SinkStep::Wrote(n)) => {
+                        err_sink.buf.advance(n);
+                        if err_sink.buf.is_empty() {
+                            err_sink.flush_pending = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                        err_sink.fail();
+                        if let Err(e) = queue_stdin_eof(&mut to_daemon, &mut stdin_open) {
+                            break Err(e);
+                        }
+                    }
+                    Err(e) => break Err(Error::Io(e)),
                 }
             }
             sig = signals.recv(), if signals_open => {
@@ -274,10 +536,24 @@ pub async fn run(
                             });
                         }
                         last_int = Some(now);
-                        write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::Signal(Signal::Int)).await?;
+                        if report.is_none()
+                            && let Err(e) = append_exec_frame(
+                                &mut to_daemon,
+                                &ExecFrame::<ExecRequest>::Signal(Signal::Int),
+                            )
+                        {
+                            break Err(e);
+                        }
                     },
                     Some(sig) => {
-                        write_exec_frame(&mut writer, &ExecFrame::<ExecRequest>::Signal(sig)).await?;
+                        if report.is_none()
+                            && let Err(e) = append_exec_frame(
+                                &mut to_daemon,
+                                &ExecFrame::<ExecRequest>::Signal(sig),
+                            )
+                        {
+                            break Err(e);
+                        }
                     },
                     None => signals_open = false,
                 }
@@ -286,7 +562,7 @@ pub async fn run(
     };
 
     let _ = writer.shutdown().await;
-    report
+    outcome
 }
 
 /// Per-stream capture cap for the in-memory capture below: keep at most this
@@ -480,7 +756,10 @@ pub fn download_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_capped, is_bare_word, quote_remote_path, shell_quote};
+    use super::{
+        WriteBuffer, append_capped, finish_report, is_bare_word, quote_remote_path, shell_quote,
+    };
+    use crate::proto::ExitReport;
 
     #[test]
     fn append_capped_keeps_prefix_and_counts_the_rest() {
@@ -539,5 +818,44 @@ mod tests {
         // Inner tildes are literal path characters.
         assert_eq!(quote_remote_path("/root/~/x"), "'/root/~/x'");
         assert_eq!(quote_remote_path(""), "''");
+    }
+
+    #[test]
+    fn write_buffer_tracks_partial_writes_and_keeps_appended_frames() {
+        let mut buf = WriteBuffer::default();
+        buf.push(b"first");
+        buf.advance(2);
+        assert_eq!(buf.pending(), b"rst");
+        // Bytes appended while a frame is partially written stay behind its
+        // remaining bytes.
+        buf.push(b"second");
+        assert_eq!(buf.pending(), b"rstsecond");
+        buf.advance(9);
+        assert!(buf.is_empty());
+        assert_eq!(buf.pending(), b"");
+        buf.start(b"frame".to_vec());
+        assert_eq!(buf.pending(), b"frame");
+        buf.advance(5);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn broken_local_pipe_reports_sigpipe_code_without_error() {
+        let report = ExitReport {
+            code: 0,
+            cwd: Some("/tmp".into()),
+            error: Some("daemon side error".into()),
+            timed_out: true,
+        };
+        let normal = finish_report(report.clone(), false);
+        assert_eq!(normal.code, 0);
+        assert_eq!(normal.error.as_deref(), Some("daemon side error"));
+        assert!(normal.timed_out);
+
+        let broken = finish_report(report, true);
+        assert_eq!(broken.code, 141);
+        assert_eq!(broken.cwd.as_deref(), Some("/tmp"));
+        assert!(broken.error.is_none());
+        assert!(!broken.timed_out);
     }
 }

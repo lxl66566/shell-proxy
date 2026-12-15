@@ -85,7 +85,15 @@ async fn guard() -> Option<tokio::sync::MutexGuard<'static, ()>> {
         wait_for_daemon().await;
         let probe = run("exit 0", None, None).await;
         match probe {
-            Ok(_) => h.reachable.store(1, Ordering::SeqCst),
+            Ok((r, ..)) if r.code == 0 => h.reachable.store(1, Ordering::SeqCst),
+            Ok((r, ..)) => {
+                h.reachable.store(2, Ordering::SeqCst);
+                eprintln!(
+                    "skipping: host {} unreachable: probe exited with code {} ({:?})",
+                    h.host, r.code, r.error
+                );
+                return None;
+            },
             Err(e) => {
                 h.reachable.store(2, Ordering::SeqCst);
                 eprintln!("skipping: host {} unreachable: {e}", h.host);
@@ -899,9 +907,11 @@ async fn cli_quoted_line_runs_as_command_line() {
 }
 
 /// `--timeout` beyond the 24 h bound is rejected at argument parsing, before
-/// any daemon or host contact; no guard needed for a pure CLI failure.
+/// any daemon or host contact; it still goes through `harness()` so the env
+/// mutation is serialized with the other tests.
 #[tokio::test]
 async fn cli_rejects_huge_timeout() {
+    let _h = harness();
     let out = Command::new(env!("CARGO_BIN_EXE_sp"))
         .args(["--timeout", "99999999999999999", "--host", "ls", "true"])
         .output()

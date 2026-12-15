@@ -38,12 +38,13 @@ sp --timeout 60 make           # 超时退出码 124
 sp push patch.py /tmp/x.py     # 上传文件（local 为 `-` 时读 stdin）
 sp pull /etc/os-release -      # 下载文件（local 为 `-` 时写 stdout）
 sp doctor                      # 诊断本地/daemon/远端环境
+sp -- status                   # 与子命令同名的远端命令：`--` 后原样作为远端命令
 
 # 多 session：--session（或环境变量 SP_SESSION）选择独立的状态桶
 sp --session a cd /root && sp --session b cd /tmp
 ```
 
-参数拼接：单参数含 shell 语法时整条原文交给远端 bash；多参数逐个引用后以空格拼接，词边界不丢。复杂脚本用 `-f` 或 `cat script.sh | sp`。
+参数拼接：单参数含 shell 语法时整条原文交给远端 bash；多参数逐个引用后以空格拼接，词边界不丢。复杂脚本用 `-f` 或 `cat script.sh | sp`。远端命令与 `status`/`push`/`pull`/`doctor`/`daemon`/`mcp` 同名时用 `sp -- <命令>`（或写成带参数的完整命令行）绕过子命令匹配。
 
 退出码：远端命令的退出码原样返回，被信号杀死时为 128+n；超时被强制终止的命令改报 124（同 timeout(1)）；daemon/连接错误报 254。远端命令真实退出码恰为 124/254 时，无法与 sp 内部语义区分。
 
@@ -59,7 +60,7 @@ daemon 不存在时自动拉起，并在连接后自动部署内嵌的 `sp-serve
 
 ## MCP
 
-`sp mcp` 在 stdio 上提供 5 个工具：`exec` / `read_file` / `write_file` / `read_file_binary` / `write_file_binary`（二进制内容经 base64 编码）。命令原文直达远端 bash，无本地 shell 引号问题；cwd 跨调用保持。所有工具可选传 `session` 与 `host` 参数，分别选择独立状态桶与目标主机；exec 失败（非零退出码 / 内部错误 / 超时）时置 isError=true，结果尾部附当前 cwd。
+`sp mcp` 在 stdio 上提供 5 个工具：`exec` / `read_file` / `write_file` / `read_file_binary` / `write_file_binary`（二进制内容经 base64 编码）。命令原文直达远端 bash，无本地 shell 引号问题；cwd 跨调用保持。所有工具可选传 `session` 与 `host` 参数，分别选择独立状态桶与目标主机；exec 失败（非零退出码 / 内部错误 / 超时）时置 isError=true，结果尾部附当前 cwd。文本读取超过 64 KiB 时截断，截断说明作为独立 content block 附在末尾；二进制读取上限 48 KiB（base64 后 64 KiB），超出时返回错误而不是截断数据。
 
 两个 AI Agent 并行接入同一台机器时，各自固定一个 `SP_SESSION`（每个 agent 一个独立 `sp mcp` 进程，agent 无感知）：
 
@@ -96,7 +97,7 @@ daemon 日志位于 `<config_dir>/shell-proxy/logs/daemon.log`，记录每条命
 - 无 tty / pty，不支持 TUI 与 `top` 等全屏程序；终端 stdin（无重定向直接跑 `sp cat`）立即收到 EOF，与 ssh 行为不同；管道 stdin 正常
 - 状态 dump 上限 256KB，超出时该次状态更新被丢弃、保留旧状态
 - 命令结束后仍持有输出管道的孤儿进程：无输出进展约 2s 后尾部输出被丢弃
-- 本地客户端提前退出（管道断裂）不杀远端进程，命令跑完但输出丢弃；与 ssh 断连杀远端不同（双击 Ctrl+C 本地强退 130）
+- 本地输出管道断开（如 `sp ... | head`）时停止转发 stdin 并继续读完远端输出，远端命令不被杀死，客户端安静退出 141；与 ssh 断连杀远端不同（双击 Ctrl+C 本地强退 130）
 - `push` / `pull` 只传单个文件，不递归目录
 - `-f` 脚本与 MCP 文本工具仅支持 UTF-8（二进制用 `push` / `pull` 或 base64 工具）
 

@@ -38,15 +38,15 @@ sp --timeout 60 make           # exit code 124 on timeout
 sp push patch.py /tmp/x.py     # upload a file (local `-` reads stdin)
 sp pull /etc/os-release -      # download a file (local `-` writes stdout)
 sp doctor                      # diagnose local/daemon/remote environment
+sp -- status                   # remote command named like a subcommand: text after `--` runs as the command
 
 # Sessions: --session (or the SP_SESSION env var) selects an independent
 # state bucket; cwd/env of different sessions on one host never mix, and
 # sessions run in parallel
 sp --session a cd /root && sp --session b cd /tmp
-sp --session a pwd             # -> /root
 ```
 
-Argument assembly: if a single argument contains shell syntax, it is passed verbatim to the remote bash; with multiple arguments, each is quoted and joined with spaces, so word boundaries are preserved. For complex scripts use `-f` or `cat script.sh | sp`.
+Argument assembly: if a single argument contains shell syntax, it is passed verbatim to the remote bash; with multiple arguments, each is quoted and joined with spaces, so word boundaries are preserved. For complex scripts use `-f` or `cat script.sh | sp`. A remote command named like a subcommand (`status`, `push`, `pull`, `doctor`, `daemon`, `mcp`) can be reached with `sp -- <command>` or by passing a full command line with arguments.
 
 Exit codes: a remote command's exit code is returned as-is, 128+n when it is killed by a signal; a command force-terminated on timeout reports 124 (as timeout(1) does); daemon/connection errors report 254. A remote command whose real exit code is exactly 124 or 254 is indistinguishable from sp's internal meanings.
 
@@ -62,7 +62,7 @@ The daemon is started automatically if absent, and deploys the embedded `sp-serv
 
 ## MCP
 
-`sp mcp` serves five tools over stdio: `exec` / `read_file` / `write_file` / `read_file_binary` / `write_file_binary` (binary content is base64-encoded). Command text goes straight to the remote bash, so there are no local shell quoting issues; cwd persists across invocations. Every tool takes optional `session` and `host` parameters, selecting an independent state bucket and the target host; a failed exec (non-zero exit code, internal error, or timeout) sets isError=true, and the result ends with the current cwd.
+`sp mcp` serves five tools over stdio: `exec` / `read_file` / `write_file` / `read_file_binary` / `write_file_binary` (binary content is base64-encoded). Command text goes straight to the remote bash, so there are no local shell quoting issues; cwd persists across invocations. Every tool takes optional `session` and `host` parameters, selecting an independent state bucket and the target host; a failed exec (non-zero exit code, internal error, or timeout) sets isError=true, and the result ends with the current cwd. Text reads are clipped at 64 KiB with the truncation notice in a separate content block; binary reads are capped at 48 KiB (64 KiB encoded) and return an error instead of truncated data when exceeded.
 
 For two AI agents working in parallel on the same host, pin one `SP_SESSION` each (one `sp mcp` process per agent, invisible to the agent):
 
@@ -95,7 +95,7 @@ Daemon logs live at `<config_dir>/shell-proxy/logs/daemon.log`, recording the ti
 - No tty/pty, so TUIs and fullscreen programs like `top` are unsupported; terminal stdin (running `sp cat` without redirection) gets an immediate EOF, unlike ssh; piped stdin works fine
 - State dumps are capped at 256 KB; when the cap is exceeded, that state update is dropped and the previous state is kept
 - Orphan processes still holding the output pipes after the command ends: tail output is dropped after about 2 s without output progress
-- When the local client exits early (broken pipe), the remote process is not killed: the command runs to completion but its output is dropped; ssh instead kills the remote on disconnect (double Ctrl+C force-exits locally with 130)
+- When the local output pipe breaks (e.g. `sp ... | head`), stdin forwarding stops and the client keeps draining remote output until the command finishes; the remote command is not killed and the client exits quietly with 141; ssh instead kills the remote on disconnect (double Ctrl+C force-exits locally with 130)
 - `push` / `pull` transfer a single file only, no directory recursion
 - `-f` scripts and the MCP text tools are UTF-8 only (use `push` / `pull` or the base64 tools for binaries)
 

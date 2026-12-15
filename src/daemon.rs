@@ -15,6 +15,7 @@ use std::{
 
 use sp_proto::{
     EventFrame, ExecFrame, ExecRequest, ExitReport, INTERNAL_ERROR_CODE, Pong, ServeExec, Signal,
+    TIMEOUT_EXIT_CODE,
 };
 use spdlog::{
     Level, LevelFilter, Logger,
@@ -24,6 +25,7 @@ use spdlog::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Mutex, mpsc},
+    task::JoinHandle,
 };
 
 use crate::{
@@ -50,6 +52,35 @@ const ROTATE_FILES: usize = 3;
 /// best-effort, which makes the remote side kill the process group and frees
 /// the host lock.
 const WATCHDOG_GRACE: Duration = Duration::from_secs(15);
+
+/// Upper bound for `ExecChannel::open` (channel open, exec request, initial
+/// Exec frame). The three setup stages in `remote` each carry their own 30 s
+/// timeout; this bound covers them together and keeps the open phase out of
+/// the request watchdog, so a slow open is reported as a setup failure instead
+/// of a command timeout.
+const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Idle time allowed before the first (or any pre-exec) IPC frame arrives. A
+/// client that connects and stays silent must not pin the `active` counter and
+/// keep the daemon from idling out.
+const IPC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded queue depth of the daemon's per-exec output lanes.
+const EXEC_CHANNEL_CAP: usize = 16;
+
+/// Depth of the ordered stdin lane to the engine (64 KiB reads).
+const STDIN_LANE_CAP: usize = 64;
+
+/// Up to this many hosts keep a cached connection; the least recently used
+/// entry is evicted on insert.
+const MAX_HOSTS: usize = 64;
+
+/// Up to this many session buckets are retained; the least recently used idle
+/// bucket is evicted on insert.
+const MAX_SESSIONS: usize = 256;
+
+/// Longest accepted host name; host strings become map keys and log fields.
+const MAX_HOST_NAME_LEN: usize = 1024;
 
 /// Waiting time on the session lock after which a queued command is reported
 /// to the log: one wedged command would otherwise block every later command
@@ -94,23 +125,44 @@ struct SessionState {
 }
 
 /// Key of a session bucket.
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq, Clone)]
 struct SessionKey {
     host: String,
     session: SessionId,
 }
 
+/// Cached host connection with its last access stamp for LRU eviction.
+struct HostEntry {
+    conn: Arc<HostConn>,
+    last_used: u64,
+}
+
+/// Session bucket with its last access stamp for LRU eviction.
+struct SessionEntry {
+    state: Arc<SessionState>,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct Shared {
-    hosts: Mutex<HashMap<String, Arc<HostConn>>>,
+    hosts: Mutex<HashMap<String, HostEntry>>,
     /// Serializes first contact (connect + deploy) per host, eliminating the
     /// race of two concurrent cache misses each running a deploy whose stale
-    /// cleanup interferes with the other's upload. Entries are never removed:
-    /// each is one small mutex and the count is bounded by the distinct hosts
-    /// this daemon has ever contacted. Cached-connection lookups never take
-    /// these locks, so ordinary commands on a connected host run in parallel.
+    /// cleanup interferes with the other's upload. Idle entries are pruned on
+    /// lookup via `Arc::strong_count`, so the table only holds hosts with a
+    /// connect in flight or waiting for one. Cached-connection lookups never
+    /// take these locks, so ordinary commands on a connected host run in
+    /// parallel.
     connecting: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    sessions: Mutex<HashMap<SessionKey, Arc<SessionState>>>,
+    sessions: Mutex<HashMap<SessionKey, SessionEntry>>,
+    /// Monotonic stamp used to order host/session LRU eviction.
+    access_seq: AtomicU64,
+}
+
+impl Shared {
+    fn touch(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 /// Run the daemon until killed. Binds the IPC endpoint exclusively.
@@ -228,7 +280,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Single writer task keeps frame writes ordered.
-    let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(EXEC_CHANNEL_CAP);
     tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if sp_proto::write_event_frame(&mut writer, &frame)
@@ -240,7 +292,22 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     });
 
-    while let Some(frame) = sp_proto::read_exec_frame(&mut reader).await? {
+    loop {
+        let frame = if let Ok(frame) = tokio::time::timeout(
+            IPC_IDLE_TIMEOUT,
+            sp_proto::read_exec_frame::<_, ExecRequest>(&mut reader),
+        )
+        .await
+        {
+            frame?
+        } else {
+            info!(
+                "closing idle IPC connection: no frame within {}s",
+                IPC_IDLE_TIMEOUT.as_secs()
+            );
+            return Ok(());
+        };
+        let Some(frame) = frame else { break };
         match frame {
             ExecFrame::Ping => {
                 let _ = out_tx
@@ -268,7 +335,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 enum CtrlEvent {
     Signal(Signal),
     Ping,
-    /// Client pipe ended cleanly; the reader task already queued StdinEof.
+    /// Client pipe ended cleanly; the reader task also queues StdinEof.
     ClientGone,
     /// Client stream is unusable (read error, protocol violation): fail.
     Fatal(String),
@@ -283,64 +350,185 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
     out_tx: &mpsc::Sender<EventFrame>,
 ) {
     let started = Instant::now();
+    let cmd_log = abbreviate(&req.command);
+    // Bound the host string before it can enter logs or map keys.
+    let host = req.host;
+    if host.len() > MAX_HOST_NAME_LEN {
+        let msg = format!(
+            "host name too long: {} bytes (max {MAX_HOST_NAME_LEN})",
+            host.len()
+        );
+        warn!("exec rejected: {msg}");
+        let report = ExitReport {
+            code: INTERNAL_ERROR_CODE,
+            cwd: None,
+            error: Some(msg),
+            timed_out: false,
+        };
+        log_exec_summary(
+            "<oversized>",
+            "<unknown>",
+            req.cwd.as_deref().unwrap_or("~"),
+            &report,
+            started,
+            0,
+            0,
+            &cmd_log,
+        );
+        let _ = out_tx.send(EventFrame::Exit(report)).await;
+        return;
+    }
     // Defense in depth: clients validate session names too, but the daemon
     // must not trust its IPC peers (the name enters logs and map keys).
     let session = match SessionId::parse(req.session.as_deref().unwrap_or(session::DEFAULT_NAME)) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("invalid session name: {e}");
-            warn!("{msg}");
-            let _ = out_tx
-                .send(EventFrame::Exit(ExitReport {
-                    code: INTERNAL_ERROR_CODE,
-                    cwd: None,
-                    error: Some(msg),
-                    timed_out: false,
-                }))
-                .await;
+            warn!("exec host={host} invalid session name: {e}");
+            let report = ExitReport {
+                code: INTERNAL_ERROR_CODE,
+                cwd: None,
+                error: Some(msg),
+                timed_out: false,
+            };
+            log_exec_summary(
+                &host,
+                "<invalid>",
+                req.cwd.as_deref().unwrap_or("~"),
+                &report,
+                started,
+                0,
+                0,
+                &cmd_log,
+            );
+            let _ = out_tx.send(EventFrame::Exit(report)).await;
             return;
         },
     };
-    let conn = match get_or_connect(shared, &req.host).await {
+    let conn = match get_or_connect(shared, &host).await {
         Ok(c) => c,
         Err(e) => {
-            warn!("connect host={} failed: {e}", req.host);
-            let _ = out_tx
-                .send(EventFrame::Exit(ExitReport {
-                    code: INTERNAL_ERROR_CODE,
-                    cwd: None,
-                    error: Some(e.brief()),
-                    timed_out: false,
-                }))
-                .await;
+            warn!("connect host={host} session={session} failed: {e}");
+            let report = ExitReport {
+                code: INTERNAL_ERROR_CODE,
+                cwd: None,
+                error: Some(e.brief()),
+                timed_out: false,
+            };
+            log_exec_summary(
+                &host,
+                session.as_str(),
+                req.cwd.as_deref().unwrap_or("~"),
+                &report,
+                started,
+                0,
+                0,
+                &cmd_log,
+            );
+            let _ = out_tx.send(EventFrame::Exit(report)).await;
             return;
         },
     };
-    let sess = get_session(shared, &req.host, &session).await;
-    // Sessions serialize on this lock for their whole execution; a command
-    // queued behind a running one waits here (bounded by that command's end
-    // or its watchdog). Report the ones stuck past the threshold while they
-    // are still queued, so even a never-returning command leaves a trace.
-    let queued_at = Instant::now();
-    let _guard = match tokio::time::timeout(SESSION_QUEUE_WARN, sess.lock.lock()).await {
-        Ok(guard) => guard,
-        Err(_elapsed) => {
-            warn!(
-                "host={} session={} still queued behind a running command after {}ms (commands \
-                 within a session serialize; a long-running command without a timeout blocks the \
-                 session); cmd={}",
-                req.host,
-                session,
-                queued_at.elapsed().as_millis(),
-                abbreviate(&req.command),
+    let sess = match get_session(shared, &host, &session).await {
+        Ok(s) => s,
+        Err(msg) => {
+            warn!("host={host} session={session} rejected: {msg}");
+            let report = ExitReport {
+                code: INTERNAL_ERROR_CODE,
+                cwd: None,
+                error: Some(msg),
+                timed_out: false,
+            };
+            log_exec_summary(
+                &host,
+                session.as_str(),
+                req.cwd.as_deref().unwrap_or("~"),
+                &report,
+                started,
+                0,
+                0,
+                &cmd_log,
             );
-            sess.lock.lock().await
+            let _ = out_tx.send(EventFrame::Exit(report)).await;
+            return;
         },
     };
+
+    // Client lanes start before the session-lock wait: signals and client
+    // disconnect must be visible while the request is queued.
+    let (inputs, mut ctrl_rx, frame_reader) = spawn_client_lanes(reader);
+
+    let guard = match wait_for_session_lock(&sess, &mut ctrl_rx, out_tx, &host, &session, &cmd_log)
+        .await
+    {
+        Ok(guard) => guard,
+        Err(end) => {
+            frame_reader.abort();
+            let _ = frame_reader.await;
+            match end {
+                QueueEnd::Signalled(sig) => {
+                    let code = signal_exit_code(sig);
+                    let cwd = sess.cwd.lock().expect("cwd lock").clone();
+                    let report = ExitReport {
+                        code,
+                        cwd: cwd.clone(),
+                        error: None,
+                        timed_out: false,
+                    };
+                    info!(
+                        "exec host={host} session={session} cancelled while queued by signal={}",
+                        sig.as_str()
+                    );
+                    log_exec_summary(
+                        &host,
+                        session.as_str(),
+                        cwd.as_deref().unwrap_or("~"),
+                        &report,
+                        started,
+                        0,
+                        0,
+                        &cmd_log,
+                    );
+                    let _ = out_tx.send(EventFrame::Exit(report)).await;
+                },
+                QueueEnd::Fatal(msg) => {
+                    warn!(
+                        "exec host={host} session={session} client stream error while queued: \
+                         {msg}"
+                    );
+                    let report = ExitReport {
+                        code: INTERNAL_ERROR_CODE,
+                        cwd: None,
+                        error: Some(msg),
+                        timed_out: false,
+                    };
+                    log_exec_summary(
+                        &host,
+                        session.as_str(),
+                        "~",
+                        &report,
+                        started,
+                        0,
+                        0,
+                        &cmd_log,
+                    );
+                    let _ = out_tx.send(EventFrame::Exit(report)).await;
+                },
+                QueueEnd::ClientGone => {
+                    info!(
+                        "exec host={host} session={session} client disconnected while queued, \
+                         skipping execution; dur={}ms cmd={cmd_log}",
+                        started.elapsed().as_millis()
+                    );
+                },
+            }
+            return;
+        },
+    };
+
     // Assemble the serve request by moving fields out of the owned IPC
     // request instead of cloning: the command can be a large script file, a
     // copy would be dead weight. The exit log keeps its abbreviated command.
-    let cmd_log = abbreviate(&req.command);
     let start_cwd = req
         .cwd
         .clone()
@@ -353,21 +541,181 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
         timeout_ms: req.timeout_ms,
     };
 
-    // Engine input lanes, split by kind at the source: stdin data (Eof rides
-    // the same lane, which keeps EOF ordered behind the data) and signals.
-    // Both are bounded; the stdin lane is awaited end to end, so backpressure
-    // travels all the way back to the client pipe instead of ever dropping
-    // data.
-    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>(64);
-    let (sig_tx, sig_rx) = mpsc::channel::<Signal>(8);
+    let (event_tx, event_rx) = mpsc::channel::<OutputEvent>(EXEC_CHANNEL_CAP);
+    let stdout_bytes = Arc::new(AtomicU64::new(0));
+    let stderr_bytes = Arc::new(AtomicU64::new(0));
+    let bridge = spawn_output_bridge(
+        event_rx,
+        out_tx.clone(),
+        Arc::clone(&stdout_bytes),
+        Arc::clone(&stderr_bytes),
+    );
 
-    // Client-frame reader task. Stdin frames are pushed into the engine's
-    // stdin lane with a fully awaited send: when the remote stdin window is
-    // full the lane fills and this task stops reading the client pipe - the
-    // end-to-end backpressure. Signals and pings go to the loop below, so a
-    // signal is never stuck behind queued stdin data on this hop.
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlEvent>(16);
-    let frame_reader = tokio::spawn(async move {
+    let outcome = run_engine(
+        EngineContext {
+            conn: &conn,
+            host: &host,
+            session: &session,
+            cmd_log: &cmd_log,
+            serve_req: &serve_req,
+            timeout_ms: req.timeout_ms,
+            out_tx,
+        },
+        inputs,
+        event_tx,
+        &mut ctrl_rx,
+    )
+    .await;
+
+    // Teardown order: stop the client-frame reader (it owns the stdin lane
+    // send end and may be parked on a silent pipe), then join the output
+    // bridge so its byte counters are final before logging.
+    frame_reader.abort();
+    let _ = frame_reader.await;
+    let _ = bridge.await;
+
+    let evict = outcome.is_err() && conn.conn.is_closed();
+    let report = match outcome {
+        Ok(o) => {
+            if let Some(cwd) = &o.new_cwd {
+                *sess.cwd.lock().expect("cwd lock") = Some(cwd.clone());
+            }
+            ExitReport {
+                code: o.exit_code,
+                cwd: o.new_cwd,
+                error: None,
+                timed_out: o.timed_out,
+            }
+        },
+        Err(failure) => failure.into_report(),
+    };
+    drop(guard);
+
+    // A dead connection cannot be retried transparently (forwarded stdin is
+    // gone), so drop the host entry; the next command reconnects on its own.
+    // Session buckets survive the eviction: cwd is a string tied to the
+    // session, not the connection, and shell state lives on the remote
+    // filesystem; both resume after the reconnect.
+    if evict {
+        let mut hosts = shared.hosts.lock().await;
+        // Evict only the exact instance that failed: a concurrent task may
+        // already have reconnected and installed a healthy connection, which
+        // an unconditional remove would discard for nothing.
+        if hosts
+            .get(&host)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.conn, &conn))
+        {
+            warn!(
+                "host={host} session={session} connection lost, evicting connection (sessions \
+                 keep their cwd and state)"
+            );
+            hosts.remove(&host);
+        }
+    }
+
+    log_exec_summary(
+        &host,
+        session.as_str(),
+        start_cwd.as_deref().unwrap_or("~"),
+        &report,
+        started,
+        stdout_bytes.load(Ordering::Relaxed),
+        stderr_bytes.load(Ordering::Relaxed),
+        &cmd_log,
+    );
+
+    let _ = out_tx.send(EventFrame::Exit(report)).await;
+}
+
+/// Engine input lanes produced by the client-frame reader task.
+struct EngineInputs {
+    stdin_rx: mpsc::Receiver<StdinEvent>,
+    sig_rx: mpsc::Receiver<Signal>,
+    sig_tx: mpsc::Sender<Signal>,
+}
+
+/// Why a queued request ended before acquiring the session lock.
+enum QueueEnd {
+    Signalled(Signal),
+    Fatal(String),
+    ClientGone,
+}
+
+/// End of the engine phase that is not a normal execution result.
+enum EngineFailure {
+    Failed(String),
+    Watchdog(String),
+}
+
+impl EngineFailure {
+    fn into_report(self) -> ExitReport {
+        match self {
+            Self::Failed(msg) => ExitReport {
+                code: INTERNAL_ERROR_CODE,
+                cwd: None,
+                error: Some(msg),
+                timed_out: false,
+            },
+            Self::Watchdog(msg) => ExitReport {
+                code: TIMEOUT_EXIT_CODE,
+                cwd: None,
+                error: Some(msg),
+                timed_out: true,
+            },
+        }
+    }
+}
+
+/// Shell-convention exit code (128 + n) for a signal that cancelled a queued
+/// request.
+fn signal_exit_code(signal: Signal) -> i32 {
+    match signal {
+        Signal::Int => 130,
+        Signal::Term => 143,
+        Signal::Kill => 137,
+        Signal::Hup => 129,
+    }
+}
+
+/// One line per execution attempt: host/session/cwd context, result, duration,
+/// byte counts and the abbreviated command.
+fn log_exec_summary(
+    host: &str,
+    session: &str,
+    cwd: &str,
+    report: &ExitReport,
+    started: Instant,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    cmd_log: &str,
+) {
+    let error = report
+        .error
+        .as_deref()
+        .map(|e| format!(" error={e:?}"))
+        .unwrap_or_default();
+    info!(
+        "exec host={host} session={session} cwd={cwd} rc={} dur={}ms out={stdout_bytes}B \
+         err={stderr_bytes}B cmd={cmd_log}{error}",
+        report.code,
+        started.elapsed().as_millis(),
+    );
+}
+
+/// Spawn the client-frame reader task and return the lanes it feeds.
+///
+/// Stdin frames go to a bounded ordered lane (backpressure reaches the client
+/// pipe); signals and pings go to [`CtrlEvent`] so they are handled even while
+/// the stdin lane is full. The reader starts before the session lock wait, so
+/// a queued request can be cancelled by a signal or client disconnect.
+fn spawn_client_lanes<S>(reader: S) -> (EngineInputs, mpsc::Receiver<CtrlEvent>, JoinHandle<()>)
+where
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>(STDIN_LANE_CAP);
+    let (sig_tx, sig_rx) = mpsc::channel::<Signal>(8);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlEvent>(16);
+    let task = tokio::spawn(async move {
         let mut reader = reader;
         loop {
             match sp_proto::read_exec_frame::<_, ExecRequest>(&mut reader).await {
@@ -402,11 +750,13 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
                     return;
                 },
                 Ok(None) => {
+                    // Notify the control loop first: queuing EOF on a full
+                    // stdin lane would otherwise delay disconnect handling.
+                    let _ = ctrl_tx.send(CtrlEvent::ClientGone).await;
                     // Client vanished; give the remote side EOF, not a kill,
                     // and let it finish (cwd still updates). The lane keeps
                     // the EOF ordered behind all data already queued.
                     let _ = stdin_tx.send(StdinEvent::Eof).await;
-                    let _ = ctrl_tx.send(CtrlEvent::ClientGone).await;
                     return;
                 },
                 Err(e) => {
@@ -416,186 +766,234 @@ async fn handle_exec<S: AsyncRead + Unpin + Send + 'static>(
             }
         }
     });
+    (
+        EngineInputs {
+            stdin_rx,
+            sig_rx,
+            sig_tx,
+        },
+        ctrl_rx,
+        task,
+    )
+}
 
-    let (event_tx, mut event_rx) = mpsc::channel::<OutputEvent>(256);
-    let stdout_bytes = Arc::new(AtomicU64::new(0));
-    let stderr_bytes = Arc::new(AtomicU64::new(0));
-    let bridge_tx = out_tx.clone();
-    let (out_ctr, err_ctr) = (Arc::clone(&stdout_bytes), Arc::clone(&stderr_bytes));
-    let bridge = tokio::spawn(async move {
+/// Forward engine output events into the IPC frame queue, counting bytes per
+/// stream as they pass.
+fn spawn_output_bridge(
+    mut event_rx: mpsc::Receiver<OutputEvent>,
+    out_tx: mpsc::Sender<EventFrame>,
+    stdout_bytes: Arc<AtomicU64>,
+    stderr_bytes: Arc<AtomicU64>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         while let Some(ev) = event_rx.recv().await {
             let frame = match ev {
                 OutputEvent::Stdout(d) => {
-                    out_ctr.fetch_add(d.len() as u64, Ordering::Relaxed);
+                    stdout_bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
                     EventFrame::Stdout(d)
                 },
                 OutputEvent::Stderr(d) => {
-                    err_ctr.fetch_add(d.len() as u64, Ordering::Relaxed);
+                    stderr_bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
                     EventFrame::Stderr(d)
                 },
             };
-            if bridge_tx.send(frame).await.is_err() {
+            if out_tx.send(frame).await.is_err() {
                 break;
             }
         }
-    });
+    })
+}
 
-    let outcome: std::result::Result<ExecOutcome, String> = {
-        // Scoped so the engine future is dropped before the frame reader and
-        // bridge are joined below: the bridge ends only once the engine's
-        // event sender is gone, and dropping the engine aborts its channel
-        // tasks and closes the exec channel best-effort (ExecChannel keeps
-        // them behind a drop guard), letting the remote side clean up
-        // when we abandon the execution.
-        let open = ExecChannel::open(
+/// Wait for the session lock while consuming client control frames.
+///
+/// A signal cancels the wait (the command never runs), a client disconnect or
+/// client stream error ends it, and a ping is still answered while queued.
+async fn wait_for_session_lock<'a>(
+    sess: &'a SessionState,
+    ctrl_rx: &mut mpsc::Receiver<CtrlEvent>,
+    out_tx: &mpsc::Sender<EventFrame>,
+    host: &str,
+    session: &SessionId,
+    cmd_log: &str,
+) -> std::result::Result<tokio::sync::MutexGuard<'a, ()>, QueueEnd> {
+    let queued_at = Instant::now();
+    let warn_timer = tokio::time::sleep(SESSION_QUEUE_WARN);
+    tokio::pin!(warn_timer);
+    let mut warned = false;
+    loop {
+        tokio::select! {
+            biased;
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(CtrlEvent::Signal(sig)) => return Err(QueueEnd::Signalled(sig)),
+                Some(CtrlEvent::Ping) => {
+                    let _ = out_tx
+                        .send(EventFrame::Pong(Pong {
+                            pid: std::process::id(),
+                        }))
+                        .await;
+                },
+                // Client disconnect or reader task ended without a verdict.
+                Some(CtrlEvent::ClientGone) | None => return Err(QueueEnd::ClientGone),
+                Some(CtrlEvent::Fatal(msg)) => return Err(QueueEnd::Fatal(msg)),
+            },
+            guard = sess.lock.lock() => return Ok(guard),
+            () = &mut warn_timer, if !warned => {
+                warned = true;
+                warn!(
+                    "host={host} session={session} still queued behind a running command after \
+                     {}ms (commands within a session serialize; a long-running command without a \
+                     timeout blocks the session); cmd={cmd_log}",
+                    queued_at.elapsed().as_millis(),
+                );
+            }
+        }
+    }
+}
+
+/// Context of one engine run: routing plus the fields the run logs.
+struct EngineContext<'a> {
+    conn: &'a HostConn,
+    host: &'a str,
+    session: &'a SessionId,
+    cmd_log: &'a str,
+    serve_req: &'a ServeExec,
+    timeout_ms: Option<u64>,
+    out_tx: &'a mpsc::Sender<EventFrame>,
+}
+
+/// Open the exec channel under its own bound, then run the engine under the
+/// request watchdog. Dropping the engine future tears the channel down via its
+/// drop guard (aborting channel tasks and closing the channel best-effort).
+async fn run_engine(
+    ctx: EngineContext<'_>,
+    inputs: EngineInputs,
+    event_tx: mpsc::Sender<OutputEvent>,
+    ctrl_rx: &mut mpsc::Receiver<CtrlEvent>,
+) -> std::result::Result<ExecOutcome, EngineFailure> {
+    let EngineContext {
+        conn,
+        host,
+        session,
+        cmd_log,
+        serve_req,
+        timeout_ms,
+        out_tx,
+    } = ctx;
+    let EngineInputs {
+        stdin_rx,
+        sig_rx,
+        sig_tx,
+    } = inputs;
+    let open = tokio::time::timeout(
+        EXEC_OPEN_TIMEOUT,
+        ExecChannel::open(
             conn.conn.handle(),
             &conn.serve_path,
-            &req.host,
-            &serve_req,
+            host,
+            serve_req,
             stdin_rx,
             sig_rx,
             event_tx,
-        );
-        let mut engine = std::pin::pin!(async { open.await?.wait().await });
-
-        let mut ctrl_open = true;
-        // Watchdog: serve enforces timeout_ms itself (TERM then KILL) and its
-        // drains are bounded, so a healthy execution always reports before
-        // this fires; unlimited requests opt out. Without it one wedged
-        // execution would queue every later command on the host lock forever.
-        let watchdog = req
-            .timeout_ms
-            .filter(|ms| *ms > 0)
-            .and_then(|ms| Duration::from_millis(ms).checked_add(WATCHDOG_GRACE))
-            .and_then(deadline_after);
-        if req.timeout_ms.is_some_and(|ms| ms > 0) && watchdog.is_none() {
-            warn!(
-                "host={} timeout_ms={} overflows the clock, running without a watchdog",
-                req.host,
-                req.timeout_ms.unwrap_or_default(),
-            );
-        }
-
-        loop {
-            tokio::select! {
-                ctrl = ctrl_rx.recv(), if ctrl_open => {
-                    match ctrl {
-                        Some(CtrlEvent::Signal(s)) => {
-                            info!("forwarding signal {} to engine", s.as_str());
-                            // Small lane, drained promptly by the engine's
-                            // forwarder; beyond it a signal drops with a warn
-                            // (Int also travels out of band). A closed lane
-                            // means the engine is already finishing - nothing
-                            // left to deliver to.
-                            if let Err(mpsc::error::TrySendError::Full(_)) = sig_tx.try_send(s) {
-                                warn!("signal lane full, dropping {} signal", s.as_str());
-                            }
-                        },
-                        Some(CtrlEvent::Ping) => {
-                            let _ = out_tx
-                                .send(EventFrame::Pong(Pong { pid: std::process::id() }))
-                                .await;
-                        },
-                        Some(CtrlEvent::ClientGone) => {
-                            warn!(
-                                "host={} client disconnected while the command was running; \
-                                 letting it finish",
-                                req.host
-                            );
-                        },
-                        Some(CtrlEvent::Fatal(msg)) => break Err(msg),
-                        None => {
-                            // Frame reader ended without a verdict (the
-                            // engine lanes are closing); polling a closed
-                            // channel would busy-loop, and the engine branch
-                            // settles the outcome.
-                            ctrl_open = false;
-                        },
-                    }
-                }
-                res = &mut engine => {
-                    match res {
-                        Ok(outcome) => break Ok(outcome),
-                        Err(e) => break Err(e.brief()),
-                    }
-                }
-                // Pending forever without a watchdog, so the branch needs no
-                // placeholder deadline.
-                () = async {
-                    match watchdog {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    break Err(format!(
-                        "watchdog: no exit report within {}ms; the exec channel was closed, see \
-                         the daemon log for sp-serve diagnostics",
-                        req.timeout_ms.unwrap_or_default(),
-                    ));
-                }
-            }
-        }
+        ),
+    )
+    .await;
+    let channel = match open {
+        Ok(Ok(channel)) => channel,
+        Ok(Err(e)) => return Err(EngineFailure::Failed(e.brief())),
+        Err(_) => {
+            return Err(EngineFailure::Failed(format!(
+                "host {host}: opening the exec channel did not complete within {}s",
+                EXEC_OPEN_TIMEOUT.as_secs()
+            )));
+        },
     };
-    // The frame reader may be parked reading a silent client pipe; it owns
-    // the stdin lane's send end, so it must not outlive the engine. Aborting a
-    // finished task is a no-op.
-    frame_reader.abort();
-    let _ = frame_reader.await;
-    drop(sig_tx);
-    let _ = bridge.await;
+    let mut engine = std::pin::pin!(channel.wait());
 
-    // A dead connection cannot be retried transparently (forwarded stdin is
-    // gone), so drop the host entry; the next command reconnects on its own.
-    // Session buckets survive the eviction: cwd is a string tied to the
-    // session, not the connection, and shell state lives on the remote
-    // filesystem; both resume after the reconnect.
-    if outcome.is_err() && conn.conn.is_closed() {
-        let mut hosts = shared.hosts.lock().await;
-        // Evict only the exact instance that failed: a concurrent task may
-        // already have reconnected and installed a healthy connection, which
-        // an unconditional remove would discard for nothing.
-        if hosts.get(&req.host).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-            warn!(
-                "host={} connection lost, evicting connection (sessions keep their cwd and state)",
-                req.host
-            );
-            hosts.remove(&req.host);
-        }
+    // Watchdog: serve enforces timeout_ms itself (TERM then KILL) and its
+    // drains are bounded, so a healthy execution always reports before this
+    // fires; unlimited requests opt out. Without it one wedged execution would
+    // queue every later command on the host lock forever.
+    let watchdog = timeout_ms
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| Duration::from_millis(ms).checked_add(WATCHDOG_GRACE))
+        .and_then(deadline_after);
+    if timeout_ms.is_some_and(|ms| ms > 0) && watchdog.is_none() {
+        warn!(
+            "host={host} session={session} timeout_ms={} overflows the clock, running without a \
+             watchdog",
+            timeout_ms.unwrap_or_default(),
+        );
     }
 
-    let report = match outcome {
-        Ok(o) => {
-            if let Some(cwd) = &o.new_cwd {
-                *sess.cwd.lock().expect("cwd lock") = Some(cwd.clone());
+    let mut ctrl_open = true;
+    loop {
+        tokio::select! {
+            ctrl = ctrl_rx.recv(), if ctrl_open => {
+                match ctrl {
+                    Some(CtrlEvent::Signal(s)) => {
+                        info!(
+                            "host={host} session={session} forwarding signal {} to engine; cmd={cmd_log}",
+                            s.as_str()
+                        );
+                        // Small lane, drained promptly by the engine's
+                        // forwarder; beyond it a signal drops with a warn
+                        // (Int also travels out of band). A closed lane
+                        // means the engine is already finishing - nothing
+                        // left to deliver to.
+                        if let Err(mpsc::error::TrySendError::Full(_)) = sig_tx.try_send(s) {
+                            warn!(
+                                "host={host} session={session} signal lane full, dropping {} \
+                                 signal; cmd={cmd_log}",
+                                s.as_str()
+                            );
+                        }
+                    },
+                    Some(CtrlEvent::Ping) => {
+                        let _ = out_tx
+                            .send(EventFrame::Pong(Pong {
+                                pid: std::process::id(),
+                            }))
+                            .await;
+                    },
+                    Some(CtrlEvent::ClientGone) => {
+                        warn!(
+                            "host={host} session={session} client disconnected while the command \
+                             was running; letting it finish; cmd={cmd_log}"
+                        );
+                    },
+                    Some(CtrlEvent::Fatal(msg)) => return Err(EngineFailure::Failed(msg)),
+                    None => {
+                        // Frame reader ended without a verdict (the engine
+                        // lanes are closing); polling a closed channel would
+                        // busy-loop, and the engine branch settles the
+                        // outcome.
+                        ctrl_open = false;
+                    },
+                }
             }
-            ExitReport {
-                code: o.exit_code,
-                cwd: o.new_cwd,
-                error: None,
-                timed_out: o.timed_out,
+            res = &mut engine => {
+                return match res {
+                    Ok(outcome) => Ok(outcome),
+                    Err(e) => Err(EngineFailure::Failed(e.brief())),
+                };
             }
-        },
-        Err(msg) => ExitReport {
-            code: INTERNAL_ERROR_CODE,
-            cwd: None,
-            error: Some(msg),
-            timed_out: false,
-        },
-    };
-
-    info!(
-        "exec host={} session={} cwd={} rc={} dur={}ms out={}B err={}B cmd={}",
-        req.host,
-        session,
-        start_cwd.as_deref().unwrap_or("~"),
-        report.code,
-        started.elapsed().as_millis(),
-        stdout_bytes.load(Ordering::Relaxed),
-        stderr_bytes.load(Ordering::Relaxed),
-        cmd_log,
-    );
-
-    let _ = out_tx.send(EventFrame::Exit(report)).await;
+            // Pending forever without a watchdog, so the branch needs no
+            // placeholder deadline.
+            () = async {
+                match watchdog {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                return Err(EngineFailure::Watchdog(format!(
+                    "host {host} session {session}: watchdog: no exit report within {}ms (+{}s \
+                     grace); aborting the exec channel",
+                    timeout_ms.unwrap_or_default(),
+                    WATCHDOG_GRACE.as_secs(),
+                )));
+            }
+        }
+    }
 }
 
 fn abbreviate(s: &str) -> String {
@@ -622,20 +1020,31 @@ fn abbreviate(s: &str) -> String {
 /// A fresh connect, including the deploy inside it, runs under
 /// [`CONNECT_DEPLOY_TIMEOUT`] - cached connections skip the bound entirely.
 async fn get_or_connect(shared: &Arc<Shared>, host: &str) -> Result<Arc<HostConn>> {
-    let live = |hosts: &HashMap<String, Arc<HostConn>>| {
-        hosts.get(host).filter(|c| !c.conn.is_closed()).cloned()
-    };
-    if let Some(conn) = live(&*shared.hosts.lock().await) {
-        return Ok(conn);
+    {
+        let mut hosts = shared.hosts.lock().await;
+        if let Some(entry) = hosts.get_mut(host)
+            && !entry.conn.conn.is_closed()
+        {
+            entry.last_used = shared.touch();
+            return Ok(Arc::clone(&entry.conn));
+        }
     }
     let first_contact = {
         let mut connecting = shared.connecting.lock().await;
+        // An entry is only needed while a task holds a clone of its lock.
+        connecting.retain(|_, lock| Arc::strong_count(lock) > 1);
         Arc::clone(connecting.entry(host.to_owned()).or_default())
     };
     let _serialized = first_contact.lock().await;
     // The previous lock holder may have connected in the meantime.
-    if let Some(conn) = live(&*shared.hosts.lock().await) {
-        return Ok(conn);
+    {
+        let mut hosts = shared.hosts.lock().await;
+        if let Some(entry) = hosts.get_mut(host)
+            && !entry.conn.conn.is_closed()
+        {
+            entry.last_used = shared.touch();
+            return Ok(Arc::clone(&entry.conn));
+        }
     }
     let attempt = connect_host(host);
     let conn = match deadline_after(CONNECT_DEPLOY_TIMEOUT) {
@@ -650,10 +1059,30 @@ async fn get_or_connect(shared: &Arc<Shared>, host: &str) -> Result<Arc<HostConn
         None => attempt.await?,
     };
     let mut hosts = shared.hosts.lock().await;
-    if let Some(existing) = live(&hosts) {
-        return Ok(existing); // another task connected first; keep the winner
+    if let Some(entry) = hosts.get_mut(host)
+        && !entry.conn.conn.is_closed()
+    {
+        entry.last_used = shared.touch();
+        return Ok(Arc::clone(&entry.conn)); // another task connected first; keep the winner
     }
-    hosts.insert(host.to_owned(), Arc::clone(&conn));
+    if !hosts.contains_key(host) && hosts.len() >= MAX_HOSTS {
+        // Prefer evicting an idle connection; every entry is a candidate only
+        // when all cached hosts have a command running.
+        let victim = hosts
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.conn) == 1)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .or_else(|| hosts.iter().min_by_key(|(_, entry)| entry.last_used))
+            .map(|(key, _)| key.clone());
+        if let Some(victim) = victim {
+            warn!("host table full, evicting least recently used host {victim}");
+            hosts.remove(&victim);
+        }
+    }
+    hosts.insert(host.to_owned(), HostEntry {
+        conn: Arc::clone(&conn),
+        last_used: shared.touch(),
+    });
     Ok(conn)
 }
 
@@ -665,24 +1094,55 @@ async fn connect_host(host: &str) -> Result<Arc<HostConn>> {
 }
 
 /// Get the state bucket of one (host, session), creating it on first use.
-/// The table lock is a short critical section; buckets are never removed:
-/// each holds one bounded string and the daemon lifetime bounds the count.
-async fn get_session(shared: &Arc<Shared>, host: &str, session: &SessionId) -> Arc<SessionState> {
+/// The table is capped at [`MAX_SESSIONS`]: on insert the least recently used
+/// idle bucket is evicted; when every bucket has a running command, the new
+/// request is rejected instead of discarding a live session's cwd state.
+async fn get_session(
+    shared: &Arc<Shared>,
+    host: &str,
+    session: &SessionId,
+) -> std::result::Result<Arc<SessionState>, String> {
     let key = SessionKey {
         host: host.to_owned(),
         session: session.clone(),
     };
     let mut sessions = shared.sessions.lock().await;
-    sessions
-        .entry(key)
-        .or_insert_with(|| {
-            debug!("session created host={host} session={session}");
-            Arc::new(SessionState {
-                cwd: std::sync::Mutex::new(None),
-                lock: Mutex::new(()),
-            })
-        })
-        .clone()
+    let tick = shared.touch();
+    if let Some(entry) = sessions.get_mut(&key) {
+        entry.last_used = tick;
+        return Ok(Arc::clone(&entry.state));
+    }
+    if sessions.len() >= MAX_SESSIONS {
+        let victim = sessions
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.state) == 1)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone());
+        match victim {
+            Some(victim) => {
+                debug!(
+                    "session table full, evicting least recently used session host={} session={}",
+                    victim.host, victim.session
+                );
+                sessions.remove(&victim);
+            },
+            None => {
+                return Err(format!(
+                    "session table full: {MAX_SESSIONS} sessions have running commands"
+                ));
+            },
+        }
+    }
+    debug!("session created host={host} session={session}");
+    let state = Arc::new(SessionState {
+        cwd: std::sync::Mutex::new(None),
+        lock: Mutex::new(()),
+    });
+    sessions.insert(key, SessionEntry {
+        state: Arc::clone(&state),
+        last_used: tick,
+    });
+    Ok(state)
 }
 
 // -- logging -----------------------------------------------------------------
